@@ -14,11 +14,14 @@ this repository.
 - Share a real sensor or metrics trace that can be added as a benchmark.
 
 For anything larger than a small fix, open an issue first so the approach can be
-discussed before you spend time on it.
+discussed before you spend time on it. Use the [issue chooser](https://github.com/shrunk-db/shrunk/issues/new/choose)
+for bugs, enhancements, and documentation issues. For suspected vulnerabilities,
+follow the private reporting steps in the [Security Policy](SECURITY.md).
 
 ## Before you start
 
 - Read the [README](README.md) for the high-level idea.
+- Follow the [Code of Conduct](CODE_OF_CONDUCT.md) in all project spaces.
 - Read [Architecture](docs/Architecture.md) for blocks, codecs, and the query
   path.
 - Read [Info](docs/Info.md) for the CLI, the Rust API, and the on-disk format.
@@ -111,10 +114,8 @@ the pull request.
 
 ### Update the documentation
 
-Documentation lives in two places:
-
-- `README.md` is the short overview: the problem, the query idea, what shrunk is
-  not, the layout, and the limits.
+- `README.md` introduces shrunk, its storage and query approach, and its current
+  limits.
 - `docs/` holds the detail:
   - `docs/Install.md`: build, demo, and first benchmark.
   - `docs/Architecture.md`: blocks, codecs, headers, and the query path.
@@ -183,8 +184,9 @@ If a pull request is a draft, say so in the title or use GitHub's draft feature.
 
 A good bug report includes:
 
-- The shrunk version or commit hash.
-- Your operating system, Rust version (`rustc --version`), and build profile.
+- The shrunk version, commit hash, or container image identifier.
+- Your operating system and architecture, plus Rust version (`rustc --version`)
+  and build profile if you built from source.
 - The smallest data or command that reproduces the problem.
 - What you expected and what happened instead.
 - The full error message or panic backtrace.
@@ -196,22 +198,16 @@ it to a synthetic fixture first.
 
 ## Feature requests
 
-Describe:
-
-- The workload: series count, points per series, value shape (counter, gauge,
-  oscillating, noisy), and timestamp regularity.
-- The question you want to answer and how often.
-- What you tried, including the current file size or query time.
-- Why the existing codecs or query path are not enough.
-
-Concrete numbers and a reproducible example are much more useful than a general
-request.
+Describe the problem, the proposed change, and any alternatives you considered.
+For storage or query changes, include the workload and relevant measurements.
+Series count, points per series, value shape, timestamp regularity, query
+frequency, file size, and query time can help explain the request.
 
 ## Questions
 
-Open a GitHub issue with the `question` label, or start a discussion if the
-repository has discussions enabled. For a small clarification, a pull request
-comment is fine.
+For a question outside the scope of the forms, open a blank issue or start a
+discussion if the repository has discussions enabled. For a small clarification
+about a pull request, comment on that pull request.
 
 Be respectful and assume good intent. This is a small project maintained in
 spare time; reviews may take a few days.

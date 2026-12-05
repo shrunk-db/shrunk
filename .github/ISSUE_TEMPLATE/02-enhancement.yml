@@ -1,0 +1,27 @@
+name: Feature or enhancement
+description: Suggest a feature or an improvement to shrunk.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe what you are trying to do and what the current behavior makes difficult.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-change
+    attributes:
+      label: Proposed change
+      description: Explain what should change and how you would tell whether the change solves the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Share other approaches or workarounds you tried and their trade-offs.
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Link related issues or include workload details, measurements, or compatibility concerns if relevant.

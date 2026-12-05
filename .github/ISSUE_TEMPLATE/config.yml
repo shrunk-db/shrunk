@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/shrunk-db/shrunk/security/advisories/new
+    about: Send a confidential report to the project maintainers through GitHub.

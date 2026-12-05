@@ -1,0 +1,22 @@
+name: Documentation
+description: Report missing, incorrect, or unclear documentation.
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Page or section
+      description: Link to the affected page or name the section where the information belongs.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Documentation issue
+      description: Explain what is missing, incorrect, or unclear and what you were trying to do.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested update
+      description: Share a correction, example, or source if you have one.

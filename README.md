@@ -102,8 +102,6 @@ the label on the box.
   snapshot file and a write-ahead log.
 - It is not a replacement for Prometheus, InfluxDB, or TimescaleDB. There is no
   replication, clustering, or SQL.
-- It is not lossless magic for every data set. Noisy floating point sensors get
-  about 2x. Integer counters and flat signals get 10x to 200x.
 - It is a small project meant to be read, run, and extended.
 
 ## Documentation
@@ -122,49 +120,32 @@ the label on the box.
   verdicts, and trade-offs.
 - [Pre-hardening baseline](docs/BASELINE.md): the numbers this work started
   from.
-- [Contributing](CONTRIBUTING.md): development setup, the pull request process,
-  and the pull request template.
 
-## Layout
+## Community
 
-```text
-src/bits.rs      bit writer/reader
-src/block.rs     block construction, metadata, codec selection, lazy payloads
-src/codec.rs     gorilla, delta-varint, rle, gorilla-rle, dolphin, predictor, raw
-src/crc.rs       CRC-32
-src/db.rs        series, writes, queries, aggregates, format versions, checkpoints
-src/lifecycle.rs deletes, explicit retention, downsampling, materialized rollups
-src/gen.rs       deterministic synthetic data
-src/wal.rs       write-ahead log, replay, truncation
-src/main.rs      CLI
-tests/           integration tests and legacy fixtures
-docs/            install, architecture, CLI/format, testing, compression notes
-CONTRIBUTING.md  contribution guide and PR checklist
-```
+- [Code of Conduct](CODE_OF_CONDUCT.md) for community standards and reporting
+  conduct concerns.
+- [Security Policy](SECURITY.md) for privately reporting vulnerabilities.
+- [Issue templates](https://github.com/shrunk-db/shrunk/issues/new/choose) for
+  bugs, enhancements, and documentation issues.
+- [Contributing](CONTRIBUTING.md) for development setup and the pull request process.
 
 ## Limits
 
-These are deliberate for a small project:
-
-- One writer at a time. The WAL makes appends durable, but there is no
-  multi-writer coordination or general transaction API.
-- A checkpoint rewrites the whole snapshot. Incremental appends avoid that cost
-  until you checkpoint, but the snapshot itself is still a full rewrite.
-- `open` reads and validates the snapshot one block at a time. For v3,
-  the block index stays in memory and queries read payloads from disk as needed.
-- Deletes and retention rewrite snapshots. Retention windows are applied
-  explicitly using caller-supplied event time; the HTTP service also supports
-  an opt-in policy using its wall clock, disabled by default.
-  Fixed-width downsampling and one-time materialized rollups support count,
-  sum, min, max, and average; rollups do not update when the source changes.
-- No multi-series joins or expression language. One series per query, one
-  comparison per value filter.
-- Gorilla's advantage depends on data. Noisy f64 gauges get about 2x. Integer
-  counters and flat signals get 10x to 200x.
-- A 58-byte block overhead means very small series can occupy more space than raw
-  points. Increasing block size does not combine points from different series.
-- Aggregates ignore NaN in sum, avg, min, and max. Count counts every point.
-- The predictor codec reuses 64 KiB of scratch space per thread that runs the codec.
+- Durable writes use one writer per database. An exclusive WAL lock rejects a
+  second writer, and atomic write batches cover one series at a time.
+- Checkpoints rewrite the full snapshot. Durable deletes, retention that removes
+  data, and rollup creation can rewrite it twice.
+- `open` reads and validates a v3 snapshot one block at a time. The block index
+  stays in memory, and queries read compressed payloads from disk as needed.
+  Each v3 snapshot is limited to one million blocks and 64 GiB.
+- Queries and aggregates operate on one series at a time, with at most one
+  value comparison per request.
+- Materialized rollups capture the source at creation time. Reflecting later
+  source changes requires rebuilding the rollup.
+- Compression depends on the data. Each v3 block belongs to one series and adds
+  58 bytes of metadata and checksums, so small series can occupy more space than
+  raw points.
 
 ## License
 

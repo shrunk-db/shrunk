@@ -1,0 +1,40 @@
+name: Bug report
+description: Report unexpected behavior in shrunk.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue will be public. [Report suspected vulnerabilities privately](https://github.com/shrunk-db/shrunk/security/advisories/new).
+        Remove credentials and private production data from any examples, logs, or attachments.
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: What happened?
+      description: Describe the behavior you observed and include any relevant error message.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Share the smallest set of steps or commands and use synthetic data if a fixture is needed. If the bug is intermittent, describe when it occurred.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Version and environment
+      description: Include the version, commit, or container image, the operating system and architecture, and the Rust version and build profile if you built from source.
+    validations:
+      required: true
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Include any relevant logs or backtrace and say if an older build created the data file.
