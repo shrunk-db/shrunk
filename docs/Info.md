@@ -13,7 +13,7 @@ shrunk query <db> --series NAME [--from MS] [--to MS]
               [--gt X|--ge X|--lt X|--le X|--eq X|--ne X]
               [--every MS] [--limit N] [--csv] [--explain]
 
-shrunk select <db> '<SELECT statement>' [--csv] [--explain]
+shrunk select <db> '<SELECT statement>' [--params N[,N...]] [--csv] [--explain]
 
 shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
 shrunk retain <db> --since MS
@@ -42,7 +42,7 @@ shrunk stats /tmp/cpu.db
 shrunk query /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000600000 --agg avg --explain
 shrunk query /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000600000 --gt 60 --limit 5
 shrunk query /tmp/cpu.db --series cpu --every 60000 --agg avg --csv --explain
-shrunk select /tmp/cpu.db 'SELECT timestamp, value FROM cpu WHERE value > 60 ORDER BY timestamp DESC LIMIT 5' --csv
+shrunk select /tmp/cpu.db "SELECT timestamp, value FROM cpu WHERE (value < 30 OR value > 60) AND timestamp >= '2023-11-14T22:13:20Z' ORDER BY timestamp DESC LIMIT 5" --csv
 shrunk rollup /tmp/cpu.db --series cpu --target cpu.minute --every 60000 --agg avg
 shrunk delete /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000059999
 shrunk retain /tmp/cpu.db --now 1700086400000 --window 86400000
@@ -85,14 +85,94 @@ aggregate states.
 
 `select` reads one series. Pass the whole statement as one argument, as in the
 CLI example above. It can project timestamp and value columns or return a
-single aggregate. Use `WHERE` to combine comparisons with `AND`, and
+single aggregate, optionally grouped by time. Use `AND` and `OR` in
+`WHERE` to combine comparisons.
+`AND` binds more tightly than `OR`. Use parentheses to group expressions and
 `ORDER BY timestamp DESC LIMIT n` to find the latest matching points.
 
-The statement may be up to 64 KiB with up to 64 comparisons. `LIMIT 0`
-returns zero rows. Rows use space-separated columns by default. `--csv`
-adds a header and uses commas, and `--explain` writes query statistics to
-stderr. See the [SELECT query microbenchmark](Testing.md#select-query-microbenchmark)
-for the block-skip and metadata fast paths.
+Timestamp comparisons accept signed 64-bit Unix milliseconds or single-quoted
+UTC literals such as `'2023-11-14T22:13:20Z'` and `'2023-11-14T22:13:20.001Z'`.
+Use `YYYY-MM-DDTHH:MM:SS[.mmm]Z` with uppercase `T` and `Z`. Dates follow the
+Gregorian calendar extended to years 0001 through 9999. If present, the
+fraction contains exactly three digits. UTC offsets and leap seconds are
+rejected. Returned timestamps are always integer milliseconds.
+
+Comparisons use `=`, `!=`, `<>`, `<`, `<=`, `>`, or `>=`. Write value bounds
+as finite numbers. A stored
+NaN satisfies `!=` and `<>` and fails the other comparisons.
+
+Statements allow up to 64 KiB, 64 comparisons, 66 parameters, and 32 levels
+of nested WHERE parentheses. `LIMIT 0` returns zero rows. Rows use space-separated
+columns by default. `--csv` adds a header and uses commas, and `--explain`
+writes query statistics to stderr. See the
+[SELECT query microbenchmark](Testing.md#select-query-microbenchmark) for
+block skipping and metadata aggregates.
+
+#### Grouped aggregates
+
+```sh
+shrunk select /tmp/cpu.db "SELECT AVG(value) FROM cpu
+  WHERE timestamp >= '2023-11-14T22:13:20Z' AND (value > 60 OR value < 30)
+  GROUP BY time_bucket(60000) LIMIT 5" --csv
+```
+
+`GROUP BY time_bucket(width_ms)` follows the optional `WHERE` clause and
+requires a single aggregate. Use a positive integer width in milliseconds.
+Rows contain the bucket start timestamp followed by the aggregate value, in
+ascending timestamp order. Buckets are aligned to timestamp zero, including for
+negative timestamps. A bucket start below `i64::MIN` is reported as `i64::MIN`.
+Only matching points contribute, including in partial buckets. Empty buckets
+are omitted and `LIMIT` counts emitted buckets. For buckets containing only
+NaNs, average, min, and max return `null`, sum returns zero, and count includes
+every matching point. Arithmetic NaN is printed as `NaN`.
+
+#### Positional parameters
+
+Use `?` for a timestamp or value comparison operand, a bucket width, or a
+`LIMIT`. Supply exactly one number per `?`, from left to right. Timestamps and
+bucket widths use signed 64-bit integers, and bucket widths must be positive.
+Limits use nonnegative signed 64-bit integers that fit the platform's `usize`.
+Value comparisons accept integers and finite floating-point numbers and compare
+as `f64`. A `?` in a double-quoted series name is part of the identifier.
+
+```sh
+shrunk select /tmp/cpu.db \
+  'SELECT AVG(value) FROM cpu WHERE timestamp >= ? AND value > ? GROUP BY time_bucket(?) LIMIT ?' \
+  --params 1700000000000,60.5,60000,5 --csv
+```
+
+Pass `--params` once as a comma-separated list without whitespace. Every entry
+must contain a number and can start with a sign. Numbers without a decimal point
+or exponent must fit a signed 64-bit integer. Include a decimal point or `e`/`E`
+exponent for a finite floating-point number. Omit `--params` when the statement
+has no placeholders. Parameters are parsed as numbers and bound directly to
+the statement.
+
+#### Paginating point rows
+
+Pair `ORDER BY timestamp` with `LIMIT` and include the timestamp in the
+projection. For the next page, use the last returned timestamp as an exclusive
+bound with `timestamp < last_timestamp` for descending order or
+`timestamp > last_timestamp` for ascending order. Keep the same order and
+filters throughout. Group an OR expression with parentheses before joining it
+to the cursor bound with AND. Each timestamp is unique within a series, so
+it is sufficient as the cursor.
+
+```sh
+db=$(mktemp -d)/cpu.db
+shrunk seed "$db" --series cpu --points 5 --start 1700000000000 --interval 1000
+shrunk select "$db" "SELECT * FROM cpu WHERE timestamp >= '2023-11-14T22:13:20Z'
+  ORDER BY timestamp DESC LIMIT 2" --csv
+# The first page ends at 1700000003000.
+shrunk select "$db" "SELECT * FROM cpu WHERE timestamp >= '2023-11-14T22:13:20Z'
+  AND timestamp < 1700000003000 ORDER BY timestamp DESC LIMIT 2" --csv
+```
+
+Stop after a page with fewer rows than the limit. To read a fixed view across
+pages, run them against the same unchanged `Db` handle. Separate CLI calls open
+the database anew. On a changing series, deletions can remove points from later
+pages. New appends can appear on later ascending pages, while a descending
+continuation excludes points newer than its cursor.
 
 ## Library
 
@@ -128,6 +208,23 @@ println!("avg = {:?}", avg.value);
 let latest = db
     .select("SELECT timestamp FROM cpu WHERE value >= 50 ORDER BY timestamp DESC LIMIT 5")
     .unwrap();
+println!("latest = {:?}", latest.rows);
+```
+
+`Db::select_with_params` executes a statement and its positional values in one
+call. `SelectStatement::parse` binds the values before execution, so callers can
+inspect the series, limit, and result shape or execute the same statement again.
+
+```rust
+use shrunk::{SelectParam, SelectStatement};
+
+let threshold = SelectParam::Real(50.5);
+let limit = SelectParam::Integer(5);
+let statement = SelectStatement::parse(
+    "SELECT timestamp FROM cpu WHERE value >= ? ORDER BY timestamp DESC LIMIT ?",
+    &[threshold, limit],
+).unwrap();
+let latest = statement.execute(&db).unwrap();
 println!("latest = {:?}", latest.rows);
 ```
 

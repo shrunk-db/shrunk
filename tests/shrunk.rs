@@ -3,13 +3,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 
 use shrunk::bits::{BitReader, BitWriter};
 use shrunk::gen::{generate, Pattern};
 use shrunk::{
-    Agg, Block, Codec, Db, Error, Point, Predicate, Query, SelectRows, SelectValue, FORMAT_MAGIC,
-    FORMAT_VERSION,
+    Agg, Block, Codec, Db, Error, Point, Predicate, Query, SelectParam, SelectRows,
+    SelectStatement, SelectValue, FORMAT_MAGIC, FORMAT_VERSION,
 };
+
+// A child can inherit a WAL lock between fork and exec while another test reopens the database.
+static WAL_REOPEN: RwLock<()> = RwLock::new(());
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -362,7 +366,16 @@ fn select_timestamp_bounds_aggregate_semantics_and_syntax_errors() {
         "SELECT * FROM edge WHERE value = 1e999",
         "SELECT * FROM edge WHERE value = 1 AND",
         "SELECT * FROM edge WHERE timestamp => 0",
-        "SELECT * FROM edge WHERE value = 0 OR timestamp = 0",
+        "SELECT * FROM edge WHERE value = 0 OR",
+        "SELECT * FROM edge WHERE timestamp = 0 OR OR value = 0",
+        "SELECT * FROM edge WHERE ()",
+        "SELECT * FROM edge WHERE (value = 0 OR timestamp = 0",
+        "SELECT * FROM edge WHERE (value = 0))",
+        "SELECT * FROM edge WHERE (value = 0) (timestamp = 0)",
+        "SELECT * FROM edge WHERE (value = 0 ORDER BY timestamp)",
+        "SELECT * FROM edge WHERE (timestamp = 0 OR value = 1); DROP TABLE edge",
+        "SELECT * FROM edge WHERE timestamp = 0 OR 1 = 1",
+        "SELECT * FROM edge WHERE timestamp = 0 OR value = 1e999",
         "SELECT * FROM edge ORDER BY value ASC",
         "SELECT COUNT(*) FROM edge ORDER BY timestamp",
         "SELECT * FROM edge LIMIT -1",
@@ -383,6 +396,322 @@ fn select_timestamp_bounds_aggregate_semantics_and_syntax_errors() {
 }
 
 #[test]
+fn select_utc_timestamps_match_epoch_milliseconds() {
+    let cases = [
+        ("0001-01-01T00:00:00Z", -62_135_596_800_000),
+        ("1582-10-10T00:00:00Z", -12_219_724_800_000),
+        ("1600-02-29T00:00:00Z", -11_670_998_400_000),
+        ("1900-03-01T00:00:00Z", -2_203_891_200_000),
+        ("1969-12-31T23:59:59.999Z", -1),
+        ("1970-01-01T00:00:00Z", 0),
+        ("1970-01-01T00:00:00.001Z", 1),
+        ("2000-02-29T12:34:56.789Z", 951_827_696_789),
+        ("2023-11-14T22:13:20Z", 1_700_000_000_000),
+        ("9999-12-31T23:59:59.999Z", 253_402_300_799_999),
+    ];
+    let mut db = Db::with_block_size(2);
+    let points: Vec<_> = cases.iter().map(|&(_, ts)| Point::new(ts, 0.0)).collect();
+    db.write_many("edge", &points).unwrap();
+    for (literal, ts) in cases {
+        let sql = format!("SELECT timestamp FROM edge WHERE timestamp = '{literal}'");
+        let result = db.select(&sql).unwrap();
+        assert!(
+            matches!(&result.rows, SelectRows::Timestamp(rows) if rows == &[ts]),
+            "{sql}: {:?}",
+            result.rows
+        );
+    }
+
+    let result = db
+        .select(
+            "SELECT timestamp FROM edge WHERE timestamp >= '1969-12-31T23:59:59.999Z'
+             AND timestamp <= 1 AND timestamp <> '1970-01-01T00:00:00Z' ORDER BY timestamp DESC",
+        )
+        .unwrap();
+    assert!(matches!(result.rows, SelectRows::Timestamp(rows) if rows == [1, -1]));
+}
+
+#[test]
+fn select_rejects_malformed_utc_timestamps() {
+    let mut db = Db::new();
+    db.write("edge", 0, 1.0).unwrap();
+    for literal in [
+        "''",
+        "'0'",
+        "1970-01-01T00:00:00Z",
+        "\"1970-01-01T00:00:00Z\"",
+        "'1970-01-01T00:00:00Z",
+        "'1970-01-01T00:00:00Z''",
+        "' 1970-01-01T00:00:00Z'",
+        "'1970-01-01T00:00:00Z '",
+        "'1970-01-01'",
+        "'1970-01-01T00:00:00'",
+        "'1970-01-01 00:00:00Z'",
+        "'1970-01-01t00:00:00Z'",
+        "'1970-01-01T00:00:00z'",
+        "'1970-01-01T00:00:00+00:00'",
+        "'1970-01-01T00:00:00-01:00'",
+        "'1970-01-01T00:00:00.Z'",
+        "'1970-01-01T00:00:00.1Z'",
+        "'1970-01-01T00:00:00.12Z'",
+        "'1970-01-01T00:00:00.1234Z'",
+        "'1970-01-01T00:00:00.1éZ'",
+        "'1970-01-01Té:00:00Z'",
+        "'0000-01-01T00:00:00Z'",
+        "'10000-01-01T00:00:00Z'",
+        "'1970-1-01T00:00:00Z'",
+        "'1970-00-01T00:00:00Z'",
+        "'1970-13-01T00:00:00Z'",
+        "'1970-01-00T00:00:00Z'",
+        "'1970-01-32T00:00:00Z'",
+        "'1970-04-31T00:00:00Z'",
+        "'1900-02-29T00:00:00Z'",
+        "'2000-02-30T00:00:00Z'",
+        "'2023-02-29T00:00:00Z'",
+        "'1970-01-01T24:00:00Z'",
+        "'1970-01-01T00:60:00Z'",
+        "'2016-12-31T23:59:60Z'",
+    ] {
+        let sql = format!("SELECT * FROM edge WHERE timestamp = {literal}");
+        assert!(
+            matches!(db.select(&sql), Err(Error::InvalidInput(_))),
+            "{sql}"
+        );
+    }
+    assert!(matches!(
+        db.select("SELECT * FROM edge WHERE value = '1970-01-01T00:00:00Z'"),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn select_pages_in_timestamp_order_through_integer_endpoints() {
+    let times = [i64::MIN, -3, -2, -1, 0, 1, 2, i64::MAX];
+    let points: Vec<_> = times.iter().map(|&ts| Point::new(ts, 1.0)).collect();
+    let mut db = Db::with_block_size(3);
+    db.write_many("edge", &points).unwrap();
+    let mut reversed = times;
+    reversed.reverse();
+    for (order, op, expected) in [("ASC", ">", times), ("DESC", "<", reversed)] {
+        let mut sql = format!("SELECT timestamp FROM edge ORDER BY timestamp {order} LIMIT 2");
+        for page in expected.as_chunks::<2>().0 {
+            let result = db.select(&sql).unwrap();
+            let SelectRows::Timestamp(rows) = result.rows else {
+                panic!("expected timestamp rows from {sql}");
+            };
+            assert_eq!(rows.as_slice(), page, "{sql}");
+            let cursor = rows.last().unwrap();
+            sql = format!(
+                "SELECT timestamp FROM edge WHERE timestamp {op} {cursor} ORDER BY timestamp {order} LIMIT 2"
+            );
+        }
+        let result = db.select(&sql).unwrap();
+        assert!(
+            matches!(result.rows, SelectRows::Timestamp(rows) if rows.is_empty()),
+            "{sql}"
+        );
+        assert_eq!(result.stats.blocks_visited, 0);
+    }
+}
+
+#[test]
+fn select_combined_predicates_match_full_scan() {
+    let mut db = Db::with_block_size(4);
+    let points = [
+        Point::new(i64::MIN, f64::NAN),
+        Point::new(i64::MIN + 1, f64::NEG_INFINITY),
+        Point::new(-20, -0.0),
+        Point::new(-5, 0.0),
+        Point::new(-4, -8.0),
+        Point::new(-3, 3.0),
+        Point::new(-2, f64::NAN),
+        Point::new(-1, 3.0),
+        Point::new(0, f64::NAN),
+        Point::new(1, f64::NAN),
+        Point::new(2, f64::NAN),
+        Point::new(3, f64::NAN),
+        Point::new(4, 4.0),
+        Point::new(9_007_199_254_740_992, f64::INFINITY),
+        Point::new(9_007_199_254_740_993, -7.0),
+        Point::new(i64::MAX - 1, 3.0),
+        Point::new(i64::MAX, f64::INFINITY),
+    ];
+    db.write_many("edge", &points).unwrap();
+
+    // Reopen a separate database to check the same filters against file-backed
+    // blocks as well as the in-memory blocks and the pending point.
+    let dir = TempDir::new("combined-predicates");
+    let path = dir.p("edge.shrunk");
+    let mut snapshot = Db::with_block_size(4);
+    snapshot.write_many("edge", &points).unwrap();
+    snapshot.save(&path).unwrap();
+    let snapshot = Db::open(&path).unwrap();
+
+    type Filter = fn(&Point) -> bool;
+    let cases: &[(&str, Filter)] = &[
+        ("timestamp < 0 OR value = 3 AND timestamp > 0", |p| {
+            p.ts < 0 || (p.value == 3.0 && p.ts > 0)
+        }),
+        ("(timestamp < 0 OR value = 3) AND timestamp > 0", |p| {
+            (p.ts < 0 || p.value == 3.0) && p.ts > 0
+        }),
+        (
+            "(timestamp <= -3 AND value > -1) oR (timestamp >= 1 And value < 5)",
+            |p| (p.ts <= -3 && p.value > -1.0) || (p.ts >= 1 && p.value < 5.0),
+        ),
+        (
+            "timestamp <> -1 AND ((timestamp < 0 AND value = -0.0) OR value != 3)
+                AND (timestamp < 4 OR value = 4)",
+            |p| {
+                p.ts != -1
+                    && ((p.ts < 0 && p.value == -0.0) || p.value != 3.0)
+                    && (p.ts < 4 || p.value == 4.0)
+            },
+        ),
+        (
+            "timestamp = -9223372036854775808 OR timestamp = 9223372036854775807
+                OR timestamp = 9007199254740993",
+            |p| [i64::MIN, i64::MAX, 9_007_199_254_740_993].contains(&p.ts),
+        ),
+        (
+            "timestamp < -9223372036854775808 OR timestamp > 9223372036854775807
+                OR (timestamp > 12 AND timestamp < 10) OR timestamp = -4",
+            |p| p.ts == -4,
+        ),
+        (
+            "(timestamp < -1 AND timestamp >= -1) OR (value > 4 AND value <= 4)",
+            |_| false,
+        ),
+        ("value < -1e300 OR value > 1e300", |p| p.value.is_infinite()),
+        ("value >= 0 OR value < 0", |p| !p.value.is_nan()),
+        ("value = 0 OR value <> 0", |_| true),
+        ("value = 3 OR timestamp = '1970-01-01T00:00:00.004Z'", |p| {
+            p.value == 3.0 || p.ts == 4
+        }),
+        ("value = 3 OR timestamp = 9007199254740992", |p| {
+            p.value == 3.0 || p.ts == 9_007_199_254_740_992
+        }),
+    ];
+    for db in [&db, &snapshot] {
+        for &(filter, matches) in cases {
+            let expected: Vec<_> = points.iter().copied().filter(matches).collect();
+            let reversed: Vec<_> = expected.iter().rev().copied().collect();
+            for (order, rows) in [("ASC", &expected), ("DESC", &reversed)] {
+                for limit in [0, 1, 5, expected.len() + 1] {
+                    let sql = format!(
+                        "SELECT * FROM edge WHERE {filter} ORDER BY timestamp {order} LIMIT {limit}"
+                    );
+                    let got = db.select(&sql).unwrap();
+                    assert!(
+                        matches!(got.rows, SelectRows::TimestampValue(got) if got == rows[..rows.len().min(limit)]),
+                        "{sql}"
+                    );
+                }
+            }
+            let count = db
+                .select(&format!("SELECT COUNT(*) FROM edge WHERE {filter}"))
+                .unwrap();
+            assert!(
+                matches!(
+                    count.rows,
+                    SelectRows::Aggregate { value: Some(SelectValue::Count(n)), .. }
+                    if n == expected.len() as u64
+                ),
+                "{filter}"
+            );
+        }
+    }
+}
+
+#[test]
+fn select_continuation_reads_current_series() {
+    let points: Vec<_> = (0..6).map(|ts| Point::new(ts, 1.0)).collect();
+    let mut db = Db::with_block_size(2);
+    db.write_many("cpu", &points).unwrap();
+
+    let first = db
+        .select("SELECT timestamp FROM cpu ORDER BY timestamp ASC LIMIT 2")
+        .unwrap();
+    assert!(matches!(first.rows, SelectRows::Timestamp(rows) if rows == [0, 1]));
+    let first = db
+        .select("SELECT timestamp FROM cpu ORDER BY timestamp DESC LIMIT 2")
+        .unwrap();
+    assert!(matches!(first.rows, SelectRows::Timestamp(rows) if rows == [5, 4]));
+
+    db.delete_range("cpu", 2, 3).unwrap();
+    db.write("cpu", 6, 1.0).unwrap();
+    let next = db
+        .select("SELECT timestamp FROM cpu WHERE timestamp > 1 ORDER BY timestamp ASC LIMIT 3")
+        .unwrap();
+    assert!(matches!(next.rows, SelectRows::Timestamp(rows) if rows == [4, 5, 6]));
+    let next = db
+        .select("SELECT timestamp FROM cpu WHERE timestamp < 4 ORDER BY timestamp DESC LIMIT 3")
+        .unwrap();
+    assert!(matches!(next.rows, SelectRows::Timestamp(rows) if rows == [1, 0]));
+}
+
+#[test]
+fn select_combined_predicates_skip_blocks_and_fold_metadata() {
+    let mut db = Db::with_block_size(8);
+    let points: Vec<_> = (0..=64).map(|ts| Point::new(ts, (ts / 8) as f64)).collect();
+    db.write_many("s", &points).unwrap();
+    let filter = "WHERE (timestamp >= 8 AND timestamp < 24 AND value = 2)
+                        OR (timestamp >= 40 AND timestamp < 56 AND value = 6)";
+    let sum = db
+        .select(&format!("SELECT SUM(value) FROM s {filter}"))
+        .unwrap();
+    assert!(matches!(
+        sum.rows,
+        SelectRows::Aggregate {
+            value: Some(SelectValue::Number(64.0)),
+            ..
+        }
+    ));
+    assert_eq!(sum.stats.blocks_total, 8);
+    assert_eq!(sum.stats.blocks_skipped_time, 4);
+    assert_eq!(sum.stats.blocks_skipped_value, 2);
+    assert_eq!(sum.stats.fast_blocks, 2);
+    assert_eq!(sum.stats.blocks_decoded, 0);
+
+    let latest = db
+        .select(&format!(
+            "SELECT timestamp FROM s {filter} ORDER BY timestamp DESC LIMIT 9"
+        ))
+        .unwrap();
+    let expected: Vec<_> = (48..56).rev().chain([23]).collect();
+    assert!(matches!(latest.rows, SelectRows::Timestamp(rows) if rows == expected));
+    assert_eq!(latest.stats.blocks_skipped_time, 3);
+    assert_eq!(latest.stats.blocks_skipped_value, 1);
+    assert_eq!(latest.stats.blocks_skipped_limit, 2);
+    assert_eq!(latest.stats.blocks_decoded, 2);
+
+    // The hull intersects both edge blocks but covers only two actual points.
+    let count = db
+        .select("SELECT COUNT(*) FROM s WHERE timestamp = 0 OR timestamp = 63")
+        .unwrap();
+    assert!(matches!(
+        count.rows,
+        SelectRows::Aggregate {
+            value: Some(SelectValue::Count(2)),
+            ..
+        }
+    ));
+    assert_eq!(count.stats.blocks_skipped_time, 6);
+    assert_eq!(count.stats.blocks_decoded, 2);
+    assert_eq!(count.stats.fast_blocks, 0);
+
+    let empty = db
+        .select(
+            "SELECT * FROM s WHERE (timestamp > 8 AND timestamp <= 2)
+                   OR timestamp < -9223372036854775808",
+        )
+        .unwrap();
+    assert!(matches!(empty.rows, SelectRows::TimestampValue(rows) if rows.is_empty()));
+    assert_eq!(empty.stats.blocks_skipped_time, 8);
+    assert_eq!(empty.stats.blocks_visited, 0);
+}
+
+#[test]
 fn select_limits_statement_bytes_and_comparisons() {
     let mut db = Db::new();
     db.write("s", 0, 1.0).unwrap();
@@ -392,32 +721,62 @@ fn select_limits_statement_bytes_and_comparisons() {
     statement.push(' ');
     assert!(matches!(db.select(&statement), Err(Error::Limit(_))));
 
-    let comparisons = ["timestamp >= 0", "value > -1"].repeat(32).join(" AND ");
-    let mut statement = format!("SELECT * FROM s WHERE {comparisons}");
-    assert!(db.select(&statement).is_ok());
-    statement.push_str(" AND timestamp <= 9");
-    assert!(matches!(db.select(&statement), Err(Error::Limit(_))));
+    for op in ["AND", "OR"] {
+        let comparisons = ["(timestamp >= 0)", "(value > -1)"]
+            .repeat(32)
+            .join(&format!(" {op} "));
+        let mut statement = format!("SELECT * FROM s WHERE {comparisons}");
+        assert!(db.select(&statement).is_ok());
+        statement.push_str(&format!(" {op} timestamp <= 9"));
+        assert!(matches!(db.select(&statement), Err(Error::Limit(_))));
+    }
+}
+
+#[test]
+fn select_limits_where_nesting_on_small_stack() {
+    let mut db = Db::new();
+    db.write("s", 0, 1.0).unwrap();
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let grouped = |depth: usize| {
+                format!(
+                    "SELECT * FROM s WHERE {}timestamp = 0{}",
+                    "(value < 0 OR ".repeat(depth),
+                    ")".repeat(depth),
+                )
+            };
+            assert!(db.select(&grouped(32)).is_ok());
+            assert!(matches!(db.select(&grouped(33)), Err(Error::Limit(_))));
+            let oversized = format!("SELECT * FROM s WHERE {}", "(".repeat(60 * 1024));
+            assert!(matches!(db.select(&oversized), Err(Error::Limit(_))));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn measure_query<T>(label: &str, iterations: usize, mut run: impl FnMut() -> T) {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let mut samples = [0.0; 7];
+    black_box(run());
+    for sample in &mut samples {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            black_box(run());
+        }
+        *sample = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+    }
+    samples.sort_by(f64::total_cmp);
+    println!("{label}: {:.3} µs", samples[3]);
 }
 
 #[test]
 #[ignore = "release query microbenchmark"]
 fn select_query_benchmark() {
     use std::hint::black_box;
-    use std::time::Instant;
-
-    fn measure<T>(label: &str, iterations: usize, mut run: impl FnMut() -> T) {
-        let mut samples = [0.0; 7];
-        black_box(run());
-        for sample in &mut samples {
-            let start = Instant::now();
-            for _ in 0..iterations {
-                black_box(run());
-            }
-            *sample = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
-        }
-        samples.sort_by(f64::total_cmp);
-        println!("{label}: {:.3} µs", samples[3]);
-    }
 
     let mut db = Db::new();
     let points = generate(Pattern::Cpu, 131_072, 0, 1);
@@ -429,7 +788,24 @@ fn select_query_benchmark() {
         AND value > 55 LIMIT 25";
     let average_sql = "SELECT AVG(value) FROM cpu";
     let latest_sql = "SELECT * FROM cpu ORDER BY timestamp DESC LIMIT 10";
+    let cursor_sql = "SELECT * FROM cpu WHERE timestamp < 65536 ORDER BY timestamp DESC LIMIT 10";
+    let utc_cursor_sql = "SELECT * FROM cpu WHERE timestamp < '1970-01-01T00:01:05.536Z'
+        ORDER BY timestamp DESC LIMIT 10";
+    let combined_sql =
+        "SELECT * FROM cpu WHERE (timestamp >= 102400 AND timestamp < 103424 AND value > 55)
+         OR (timestamp >= 122880 AND timestamp < 123904 AND value < 45)";
     let all = Query::new("cpu", 0, 131_071);
+    let combined_reference = || {
+        db.query(black_box(&all))
+            .unwrap()
+            .points
+            .into_iter()
+            .filter(|p| {
+                ((102_400..103_424).contains(&p.ts) && p.value > 55.0)
+                    || ((122_880..123_904).contains(&p.ts) && p.value < 45.0)
+            })
+            .collect::<Vec<_>>()
+    };
     let legacy_latest = || {
         db.query(black_box(&all))
             .unwrap()
@@ -459,30 +835,71 @@ fn select_query_benchmark() {
         (average.stats.fast_blocks, average.stats.blocks_decoded),
         (128, 0)
     );
+    let expected_page: Vec<_> = points[65_526..65_536].iter().rev().copied().collect();
+    for sql in [cursor_sql, utc_cursor_sql] {
+        let page = db.select(sql).unwrap();
+        assert!(matches!(page.rows, SelectRows::TimestampValue(rows) if rows == expected_page));
+        assert_eq!(
+            (
+                page.stats.blocks_skipped_time,
+                page.stats.blocks_decoded,
+                page.stats.blocks_skipped_limit,
+            ),
+            (64, 1, 63)
+        );
+    }
     println!("Latest 10 decoded 1 block and skipped 127 by limit");
     println!("Full SELECT AVG used 128 metadata blocks");
+    println!("Cursor page skipped 64 by time, decoded 1, and skipped 63 by limit");
+    let combined = db.select(combined_sql).unwrap();
+    assert!(
+        matches!(combined.rows, SelectRows::TimestampValue(rows) if rows == combined_reference())
+    );
+    assert_eq!(
+        (
+            combined.stats.blocks_decoded,
+            combined.stats.blocks_skipped_time
+        ),
+        (2, 126)
+    );
+    println!("Combined SELECT decoded 2 blocks and skipped 126 by time");
 
-    measure("query forward filter + limit 25", 700, || {
+    measure_query("query forward filter + limit 25", 700, || {
         db.query(black_box(&forward)).unwrap()
     });
-    measure("SELECT forward filter + limit 25", 700, || {
+    measure_query("SELECT forward filter + limit 25", 700, || {
         db.select(black_box(forward_sql)).unwrap()
     });
-    measure("aggregate full average", 1500, || {
+    measure_query("aggregate full average", 1500, || {
         db.aggregate(black_box("cpu"), 0, 131_071, Agg::Avg, None)
             .unwrap()
     });
-    measure("SELECT full average", 1500, || {
+    measure_query("SELECT full average", 1500, || {
         db.select(black_box(average_sql)).unwrap()
     });
-    measure("query full scan then take latest 10", 30, legacy_latest);
-    measure("SELECT latest 10", 700, || {
+    measure_query("query full scan then take latest 10", 30, legacy_latest);
+    measure_query("SELECT latest 10", 700, || {
         db.select(black_box(latest_sql)).unwrap()
+    });
+    measure_query("SELECT cursor page, integer", 700, || {
+        db.select(black_box(cursor_sql)).unwrap()
+    });
+    measure_query("SELECT cursor page, UTC literal", 700, || {
+        db.select(black_box(utc_cursor_sql)).unwrap()
+    });
+    measure_query(
+        "query full scan then apply combined filter",
+        30,
+        combined_reference,
+    );
+    measure_query("SELECT combined filter", 700, || {
+        db.select(black_box(combined_sql)).unwrap()
     });
 }
 
 #[test]
 fn select_cli_csv_and_explain() {
+    let _guard = WAL_REOPEN.read().unwrap();
     let dir = TempDir::new("select");
     let path = dir.p("select.shrunk");
     let mut db = Db::with_block_size(2);
@@ -504,6 +921,9 @@ fn select_cli_csv_and_explain() {
     let out = run("SELECT AVG(value) FROM cpu WHERE timestamp > 0");
     assert!(out.status.success());
     assert_eq!(out.stdout, b"avg(value)\nnull\n");
+    let out = run("SELECT value FROM cpu WHERE (timestamp < 0 OR value = 3) AND value < 10");
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"value\n3\n");
     let out = run("SELECT COUNT(*) FROM cpu LIMIT 0");
     assert!(out.status.success());
     assert_eq!(out.stdout, b"count(*)\n");
@@ -511,6 +931,670 @@ fn select_cli_csv_and_explain() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected input after SELECT"));
+}
+
+#[test]
+fn select_buckets_match_naive_filtered_aggregates() {
+    use std::collections::BTreeMap;
+
+    let mut db = Db::with_block_size(6);
+    let points: Vec<_> = (-30_i64..=37)
+        .map(|ts| {
+            let value = match ts.rem_euclid(7) {
+                0 => f64::NAN,
+                1 => -0.0,
+                _ => (ts % 5) as f64,
+            };
+            Point::new(ts, value)
+        })
+        .collect();
+    db.write_many("s", &points).unwrap();
+
+    for width in [1, 7, 12] {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for p in points
+            .iter()
+            .filter(|p| (-22..=36).contains(&p.ts) && p.ts != 9 && p.value != -2.0)
+        {
+            let width = i128::from(width);
+            let ts = i128::from(p.ts).div_euclid(width) * width;
+            groups.entry(ts as i64).or_default().push(p.value);
+        }
+        for (sql, agg) in [
+            ("COUNT(*)", Agg::Count),
+            ("SUM(value)", Agg::Sum),
+            ("MIN(value)", Agg::Min),
+            ("MAX(value)", Agg::Max),
+            ("AVG(value)", Agg::Avg),
+        ] {
+            let expected: Vec<_> = groups
+                .iter()
+                .map(|(&ts, values)| {
+                    let numbers = values.iter().copied().filter(|v| !v.is_nan());
+                    let value = match agg {
+                        Agg::Count => SelectValue::Count(values.len() as u64),
+                        Agg::Sum => SelectValue::Number(numbers.sum()),
+                        Agg::Min => numbers
+                            .reduce(f64::min)
+                            .map_or(SelectValue::Null, SelectValue::Number),
+                        Agg::Max => numbers
+                            .reduce(f64::max)
+                            .map_or(SelectValue::Null, SelectValue::Number),
+                        Agg::Avg => {
+                            let count = numbers.clone().count();
+                            if count == 0 {
+                                SelectValue::Null
+                            } else {
+                                SelectValue::Number(numbers.sum::<f64>() / count as f64)
+                            }
+                        }
+                    };
+                    (ts, value)
+                })
+                .collect();
+            for limit in [0, 1, 2, expected.len(), expected.len() + 1] {
+                let result = db
+                    .select(&format!(
+                        "SELECT {sql} FROM s WHERE timestamp >= -22 AND timestamp <= 36
+                         AND timestamp <> 9 AND value != -2 GROUP BY time_bucket({width})
+                         LIMIT {limit};"
+                    ))
+                    .unwrap();
+                let SelectRows::Buckets { function, rows } = result.rows else {
+                    panic!("expected bucket rows");
+                };
+                assert_eq!(function, agg);
+                assert_eq!(rows, expected[..limit.min(expected.len())]);
+            }
+        }
+    }
+}
+
+#[test]
+fn select_buckets_metadata_and_limit_complete_each_bucket() {
+    let mut db = Db::with_block_size(4);
+    let points: Vec<_> = (0..33).map(|ts| Point::new(ts, ts as f64)).collect();
+    db.write_many("s", &points).unwrap();
+
+    let first = db
+        .select("SELECT AVG(value) FROM s group by TIME_BUCKET (8) LIMIT 1")
+        .unwrap();
+    assert!(matches!(
+        first.rows,
+        SelectRows::Buckets { rows, .. } if rows == [(0, SelectValue::Number(3.5))]
+    ));
+    assert_eq!(first.stats.fast_blocks, 2);
+    assert_eq!(first.stats.blocks_decoded, 0);
+    assert_eq!(first.stats.blocks_skipped_limit, 6);
+
+    let bounded = db
+        .select(
+            "SELECT COUNT(*) FROM s WHERE timestamp >= 5 AND timestamp <= 32 AND timestamp != 13
+             GROUP BY time_bucket(8)",
+        )
+        .unwrap();
+    assert!(matches!(
+        bounded.rows,
+        SelectRows::Buckets { rows, .. } if rows == [
+            (0, SelectValue::Count(3)),
+            (8, SelectValue::Count(7)),
+            (16, SelectValue::Count(8)),
+            (24, SelectValue::Count(8)),
+            (32, SelectValue::Count(1)),
+        ]
+    ));
+    assert_eq!(bounded.stats.blocks_skipped_time, 1);
+    assert_eq!(bounded.stats.fast_blocks, 5);
+    assert_eq!(bounded.stats.blocks_decoded, 2);
+    assert_eq!(bounded.stats.pending_points, 1);
+
+    let no_rows = db
+        .select("SELECT COUNT(*) FROM s GROUP BY time_bucket(8) LIMIT 0")
+        .unwrap();
+    assert!(matches!(no_rows.rows, SelectRows::Buckets { rows, .. } if rows.is_empty()));
+    assert_eq!(no_rows.stats.blocks_visited, 0);
+    assert_eq!(no_rows.stats.blocks_skipped_limit, 8);
+
+    let no_matches = db
+        .select("SELECT COUNT(*) FROM s WHERE value < 0 GROUP BY time_bucket(8)")
+        .unwrap();
+    assert!(matches!(no_matches.rows, SelectRows::Buckets { rows, .. } if rows.is_empty()));
+    assert_eq!(no_matches.stats.blocks_decoded, 0);
+    assert_eq!(no_matches.stats.blocks_skipped_value, 8);
+}
+
+#[test]
+fn select_buckets_boolean_utc_filters_prove_which_blocks_can_fold() {
+    let mut db = Db::with_block_size(4);
+    let values = [
+        2.0, 2.0, 2.0, 2.0, // All match the timestamp branch.
+        1.0, 3.0, 5.0, 11.0, // Neither branch covers this block.
+        10.0, 12.0, 14.0, 16.0, // All match the value branch.
+        2.0, 2.0, 2.0, 2.0, // Neither branch matches.
+        1.0, 2.0, 20.0, 4.0, // One value matches.
+    ];
+    let points: Vec<_> = (-12..)
+        .zip(values)
+        .map(|(ts, v)| Point::new(ts, v))
+        .collect();
+    db.write_many("s", &points).unwrap();
+
+    let result = db
+        .select(
+            "SELECT AVG(value) FROM s
+             WHERE (timestamp <= '1969-12-31T23:59:59.993Z' OR value >= 10)
+             GROUP BY time_bucket(4)",
+        )
+        .unwrap();
+    assert!(matches!(
+        result.rows,
+        SelectRows::Buckets { rows, .. } if rows == [
+            (-12, SelectValue::Number(2.0)),
+            (-8, SelectValue::Number(5.0)),
+            (-4, SelectValue::Number(13.0)),
+            (4, SelectValue::Number(20.0)),
+        ]
+    ));
+    assert_eq!(result.stats.fast_blocks, 2);
+    assert_eq!(result.stats.blocks_decoded, 2);
+    assert_eq!(result.stats.blocks_skipped_value, 1);
+
+    let first = db
+        .select(
+            "SELECT COUNT(*) FROM s
+             WHERE timestamp <= '1969-12-31T23:59:59.991Z'
+                OR timestamp >= '1970-01-01T00:00:00.004Z'
+             GROUP BY time_bucket(4) LIMIT 1",
+        )
+        .unwrap();
+    assert!(matches!(
+        first.rows,
+        SelectRows::Buckets { rows, .. } if rows == [(-12, SelectValue::Count(4))]
+    ));
+    assert_eq!(first.stats.fast_blocks, 1);
+    assert_eq!(first.stats.blocks_decoded, 0);
+    assert_eq!(first.stats.blocks_skipped_limit, 4);
+}
+
+#[test]
+fn select_buckets_empty_nonfinite_and_timestamp_extremes() {
+    let mut db = Db::with_block_size(2);
+    db.write_many(
+        "s",
+        &[
+            Point::new(i64::MIN, 7.0),
+            Point::new(i64::MIN + 1, 9.0),
+            Point::new(-12, f64::NAN),
+            Point::new(-11, f64::NAN),
+            Point::new(2, f64::INFINITY),
+            Point::new(3, f64::NEG_INFINITY),
+            Point::new(i64::MAX, 1.0),
+        ],
+    )
+    .unwrap();
+    db.write("empty", 0, 0.0).unwrap();
+    db.delete_range("empty", 0, 0).unwrap();
+
+    let average = db
+        .select("SELECT AVG(value) FROM s GROUP BY time_bucket(10)")
+        .unwrap();
+    let SelectRows::Buckets { rows, .. } = average.rows else {
+        panic!("expected bucket rows");
+    };
+    assert_eq!(
+        rows[..2],
+        [
+            (i64::MIN, SelectValue::Number(8.0)),
+            (-20, SelectValue::Null)
+        ]
+    );
+    assert!(matches!(rows[2], (0, SelectValue::Number(v)) if v.is_nan()));
+    assert_eq!(
+        rows[3],
+        (9_223_372_036_854_775_800, SelectValue::Number(1.0))
+    );
+
+    let wide = db
+        .select("SELECT COUNT(*) FROM s GROUP BY time_bucket(9223372036854775807)")
+        .unwrap();
+    assert!(matches!(
+        wide.rows,
+        SelectRows::Buckets { rows, .. } if rows == [
+            (i64::MIN, SelectValue::Count(1)),
+            (-i64::MAX, SelectValue::Count(3)),
+            (0, SelectValue::Count(2)),
+            (i64::MAX, SelectValue::Count(1)),
+        ]
+    ));
+
+    let empty = db
+        .select("SELECT SUM(value) FROM empty GROUP BY time_bucket(10)")
+        .unwrap();
+    assert!(matches!(empty.rows, SelectRows::Buckets { rows, .. } if rows.is_empty()));
+    assert!(matches!(
+        db.select("SELECT COUNT(*) FROM missing GROUP BY time_bucket(10) LIMIT 0"),
+        Err(Error::UnknownSeries(s)) if s == "missing"
+    ));
+
+    // Downsampling omits the NULL bucket and keeps the arithmetic NaN bucket.
+    let legacy = db
+        .downsample_with_limit("s", -12, i64::MAX, 10, Agg::Avg, 1)
+        .unwrap();
+    assert_eq!(legacy.points.len(), 1);
+    assert_eq!(legacy.points[0].ts, 0);
+    assert!(legacy.points[0].value.is_nan());
+}
+
+#[test]
+fn select_buckets_reject_invalid_grouping() {
+    let mut db = Db::new();
+    db.write("s", 0, 0.0).unwrap();
+    for sql in [
+        "SELECT * FROM s GROUP BY time_bucket(10)",
+        "SELECT timestamp, value FROM s GROUP BY time_bucket(10)",
+        "SELECT AVG(value) FROM s GROUP time_bucket(10)",
+        "SELECT AVG(value) FROM s GROUP BY timestamp",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket 10",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket()",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(0)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(-10)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10.5)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(1e2)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(9223372036854775808)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10), timestamp",
+        "SELECT AVG(value) FROM s LIMIT 1 GROUP BY time_bucket(10)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10) WHERE value > 0",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10) ORDER BY timestamp",
+    ] {
+        assert!(
+            matches!(db.select(sql), Err(Error::InvalidInput(_))),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "release query microbenchmark"]
+fn select_bucket_query_benchmark() {
+    use std::hint::black_box;
+
+    fn group_cpu_points(points: &[Point], width: i64, limit: usize) -> Vec<(i64, SelectValue)> {
+        points
+            .chunk_by(|a, b| a.ts.div_euclid(width) == b.ts.div_euclid(width))
+            .take(limit)
+            .map(|bucket| {
+                let ts = bucket[0].ts.div_euclid(width) * width;
+                let sum = bucket.iter().map(|p| p.value).sum::<f64>();
+                (ts, SelectValue::Number(sum / bucket.len() as f64))
+            })
+            .collect()
+    }
+
+    let mut db = Db::new();
+    db.write_many("cpu", &generate(Pattern::Cpu, 131_072, 0, 1))
+        .unwrap();
+    let aligned = "SELECT AVG(value) FROM cpu GROUP BY time_bucket(4096)";
+    let limited = "SELECT AVG(value) FROM cpu GROUP BY time_bucket(4096) LIMIT 4";
+    let filtered = "SELECT AVG(value) FROM cpu WHERE timestamp >= 20001 AND timestamp <= 49995
+                    AND value > 55 GROUP BY time_bucket(1000)";
+    let all_points = Query::new("cpu", 0, 131_071);
+    let filtered_points = Query::new("cpu", 20_001, 49_995).filter(Predicate::Gt(55.0));
+
+    let materialize = |q: &Query, width, limit| {
+        let points = db.query(black_box(q)).unwrap().points;
+        group_cpu_points(&points, width, limit)
+    };
+    for (sql, q, width, limit) in [
+        (aligned, &all_points, 4096, usize::MAX),
+        (limited, &all_points, 4096, 4),
+        (filtered, &filtered_points, 1000, usize::MAX),
+    ] {
+        let result = db.select(sql).unwrap();
+        let SelectRows::Buckets { rows, .. } = result.rows else {
+            panic!("expected bucket rows");
+        };
+        let expected = materialize(q, width, limit);
+        assert_eq!(rows.len(), expected.len());
+        for ((ts, value), (expected_ts, expected_value)) in rows.iter().zip(expected) {
+            assert_eq!(*ts, expected_ts);
+            assert!(matches!((value, expected_value),
+                    (SelectValue::Number(v), SelectValue::Number(e)) if (v - e).abs() < 1e-10));
+        }
+        println!(
+            "{} rows, {} metadata blocks, {} decoded, {} skipped by limit",
+            rows.len(),
+            result.stats.fast_blocks,
+            result.stats.blocks_decoded,
+            result.stats.blocks_skipped_limit
+        );
+    }
+    let stats = db.select(limited).unwrap().stats;
+    assert_eq!(
+        (
+            stats.fast_blocks,
+            stats.blocks_decoded,
+            stats.blocks_skipped_limit
+        ),
+        (16, 0, 112)
+    );
+
+    measure_query("downsample aligned average", 1500, || {
+        db.downsample(black_box("cpu"), 0, 131_071, 4096, Agg::Avg)
+            .unwrap()
+    });
+    measure_query("SELECT aligned average", 1500, || {
+        db.select(black_box(aligned)).unwrap()
+    });
+    measure_query("query and group aligned average", 30, || {
+        materialize(&all_points, 4096, usize::MAX)
+    });
+    measure_query("SELECT aligned average LIMIT 4", 1500, || {
+        db.select(black_box(limited)).unwrap()
+    });
+    measure_query("query and group aligned average LIMIT 4", 30, || {
+        materialize(&all_points, 4096, 4)
+    });
+    measure_query("SELECT filtered unaligned average", 100, || {
+        db.select(black_box(filtered)).unwrap()
+    });
+    measure_query("query and group filtered unaligned average", 100, || {
+        materialize(&filtered_points, 1000, usize::MAX)
+    });
+}
+
+#[test]
+fn select_buckets_cli_formats_timestamps_and_typed_values() {
+    let _guard = WAL_REOPEN.read().unwrap();
+    let dir = TempDir::new("select-buckets");
+    let path = dir.p("select.shrunk");
+    let mut db = Db::new();
+    db.write_many(
+        "s",
+        &[
+            Point::new(-1, f64::NAN),
+            Point::new(0, f64::INFINITY),
+            Point::new(1, f64::NEG_INFINITY),
+        ],
+    )
+    .unwrap();
+    db.save(&path).unwrap();
+    let run = |sql: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_shrunk"))
+            .arg("select")
+            .arg(&path)
+            .arg(sql)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    let sql = "SELECT AVG(value) FROM s GROUP BY time_bucket(10)";
+    let out = run(sql, &["--csv", "--explain"]);
+    assert_eq!(out.stdout, b"timestamp,avg(value)\n-10,null\n0,NaN\n");
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("blocks: 1 total"));
+    assert_eq!(run(sql, &[]).stdout, b"-10 null\n0 NaN\n");
+    let count = run(
+        "SELECT COUNT(*) FROM s GROUP BY time_bucket(10)",
+        &["--csv"],
+    );
+    assert_eq!(count.stdout, b"timestamp,count(*)\n-10,1\n0,2\n");
+    let empty = run(&format!("{sql} LIMIT 0"), &["--csv"]);
+    assert_eq!(empty.stdout, b"timestamp,avg(value)\n");
+}
+
+#[test]
+fn select_binds_numeric_parameters_in_order() {
+    use SelectParam::{Integer, Real};
+
+    let exact = 9_007_199_254_740_993;
+    let points = [
+        Point::new(i64::MIN, -2.0),
+        Point::new(-1, -0.5),
+        Point::new(0, 1.25),
+        Point::new(9, 2.0),
+        Point::new(10, 3.0),
+        Point::new(exact - 1, 4.0),
+        Point::new(exact, 5.0),
+        Point::new(i64::MAX, 6.0),
+    ];
+    let mut db = Db::with_block_size(2);
+    db.write_many("metric?", &points).unwrap();
+    let statement = SelectStatement::parse(
+        "SELECT * FROM \"metric?\" WHERE timestamp>=? AND timestamp <= ? AND value > 3.5
+         AND value <= ? ORDER BY timestamp ASC LIMIT ?;",
+        &[Integer(exact), Integer(i64::MAX), Real(5.5), Integer(1)],
+    )
+    .unwrap();
+    assert_eq!(statement.series(), "metric?");
+    assert_eq!(statement.limit(), Some(1));
+    assert!(!statement.is_scalar());
+    for _ in 0..2 {
+        let result = statement.execute(&db).unwrap();
+        assert!(matches!(result.rows, SelectRows::TimestampValue(p) if p == points[6..7]));
+    }
+
+    let compound = db
+        .select_with_params(
+            "SELECT timestamp FROM \"metric?\" WHERE (timestamp < '1970-01-01T00:00:00Z'
+             AND value < ?) OR timestamp = ? LIMIT ?",
+            &[Real(-1.0), Integer(exact), Integer(2)],
+        )
+        .unwrap();
+    assert!(matches!(compound.rows, SelectRows::Timestamp(rows) if rows == [i64::MIN, exact]));
+
+    let buckets = SelectStatement::parse(
+        "SELECT COUNT(*) FROM \"metric?\" WHERE value >= ? GROUP BY time_bucket(?) LIMIT ?",
+        &[Integer(0), Integer(10), Integer(2)],
+    )
+    .unwrap();
+    assert!(!buckets.is_scalar());
+    assert!(matches!(
+        buckets.execute(&db).unwrap().rows,
+        SelectRows::Buckets { rows, .. }
+            if rows == [(0, SelectValue::Count(2)), (10, SelectValue::Count(1))]
+    ));
+
+    let scalar = SelectStatement::parse(
+        "SELECT SUM(value) FROM \"metric?\" WHERE timestamp = ?",
+        &[Integer(i64::MIN)],
+    )
+    .unwrap();
+    assert!(scalar.is_scalar());
+    assert_eq!(scalar.limit(), None);
+    assert!(matches!(
+        scalar.execute(&db).unwrap().rows,
+        SelectRows::Aggregate {
+            value: Some(SelectValue::Number(-2.0)),
+            ..
+        }
+    ));
+    assert!(matches!(
+        db.select_with_params("SELECT COUNT(*) FROM \"metric?\" LIMIT ?", &[Integer(0)])
+            .unwrap()
+            .rows,
+        SelectRows::Aggregate { value: None, .. }
+    ));
+}
+
+#[test]
+fn select_rejects_invalid_parameters_and_numeric_tokens() {
+    use SelectParam::{Integer, Real};
+
+    let timestamp = "SELECT * FROM s WHERE timestamp = ?";
+    let value = "SELECT * FROM s WHERE value > ?";
+    let width = "SELECT COUNT(*) FROM s GROUP BY time_bucket(?)";
+    let limit = "SELECT * FROM s LIMIT ?";
+    let invalid: &[(&str, &[SelectParam])] = &[
+        (timestamp, &[]),
+        (timestamp, &[Real(1.0)]),
+        (timestamp, &[Integer(1), Integer(2)]),
+        (value, &[Real(f64::NAN)]),
+        (value, &[Real(f64::INFINITY)]),
+        (value, &[Real(f64::NEG_INFINITY)]),
+        (width, &[Integer(0)]),
+        (width, &[Integer(-1)]),
+        (width, &[Real(1.0)]),
+        (limit, &[Integer(-1)]),
+        (limit, &[Real(1.0)]),
+        ("SELECT * FROM s LIMIT ?; SELECT * FROM s", &[Integer(1)]),
+        ("SELECT * FROM s LIMIT ?0", &[Integer(1)]),
+        ("SELECT * FROM s LIMIT +1", &[]),
+        ("SELECT * FROM s LIMIT 18446744073709551616", &[]),
+        (
+            "SELECT * FROM s WHERE timestamp = ?AND value = 1",
+            &[Integer(1)],
+        ),
+        ("SELECT * FROM s WHERE timestamp = 1AND value = 1", &[]),
+        ("SELECT * FROM s WHERE value > ?_x", &[Integer(1)]),
+        (
+            "SELECT COUNT(*) FROM s GROUP BY time_bucket(?1)",
+            &[Integer(1)],
+        ),
+        ("SELECT * FROM s WHERE timestamp = +?", &[Integer(1)]),
+        ("SELECT * FROM s WHERE timestamp = 9223372036854775808", &[]),
+        ("SELECT ? FROM s", &[Integer(1)]),
+        ("SELECT * FROM ?", &[Integer(1)]),
+        ("SELECT * FROM \"s?\"", &[Integer(1)]),
+    ];
+    for (sql, params) in invalid {
+        assert!(
+            matches!(
+                SelectStatement::parse(sql, params),
+                Err(Error::InvalidInput(_))
+            ),
+            "{sql} with {params:?}"
+        );
+    }
+
+    let conditions = ["value >= ?"; 64].join(" AND ");
+    let sql = format!("SELECT COUNT(*) FROM s WHERE {conditions} GROUP BY time_bucket(?) LIMIT ?");
+    let mut params = vec![Integer(1); SelectStatement::MAX_PARAMS];
+    assert!(SelectStatement::parse(&sql, &params).is_ok());
+    assert!(matches!(
+        SelectStatement::parse(
+            &format!("SELECT * FROM s WHERE {conditions} AND value >= ?"),
+            &params[..65],
+        ),
+        Err(Error::Limit(_))
+    ));
+    params.push(Integer(1));
+    assert!(matches!(
+        SelectStatement::parse(&sql, &params),
+        Err(Error::Limit(_))
+    ));
+    assert_eq!(
+        SelectStatement::parse(limit, &[Integer(i64::MAX)])
+            .map(|s| s.limit())
+            .ok(),
+        usize::try_from(i64::MAX).ok().map(Some),
+    );
+}
+
+#[test]
+fn select_cli_numeric_parameters() {
+    let _guard = WAL_REOPEN.read().unwrap();
+    let dir = TempDir::new("select-params");
+    let path = dir.p("select.shrunk");
+    let mut db = Db::new();
+    db.write_many(
+        "s",
+        &[
+            Point::new(-10, 1.25),
+            Point::new(9_007_199_254_740_993, 2.0),
+        ],
+    )
+    .unwrap();
+    db.save(&path).unwrap();
+    let run = |sql: &str, params: &str| {
+        Command::new(env!("CARGO_BIN_EXE_shrunk"))
+            .arg("select")
+            .arg(&path)
+            .arg(sql)
+            .args(["--csv", "--params", params])
+            .output()
+            .unwrap()
+    };
+    let sql = "SELECT * FROM s WHERE timestamp <= ? AND value > ? LIMIT ?";
+    let exact = run(sql, "9007199254740993,1.75e0,1");
+    assert!(exact.status.success(), "{:?}", exact.stderr);
+    assert_eq!(exact.stdout, b"timestamp,value\n9007199254740993,2\n");
+    let negative = run(sql, "-10,1,1");
+    assert!(negative.status.success(), "{:?}", negative.stderr);
+    assert_eq!(negative.stdout, b"timestamp,value\n-10,1.25\n");
+    for params in [
+        "",
+        "1,,0",
+        "1,0,",
+        "1, 1,1",
+        "1,NaN,1",
+        "1,1e999,1",
+        "1,9223372036854775808,1",
+        "1,1",
+        "1,1,1,1",
+        "1,1,1.0",
+        "1e0,1,1",
+        "1,1,1;SELECT",
+    ] {
+        let invalid = run(sql, params);
+        assert!(!invalid.status.success(), "{params}");
+        assert!(invalid.stdout.is_empty(), "{params}");
+    }
+}
+
+#[test]
+#[ignore = "release query microbenchmark"]
+fn select_parameter_query_benchmark() {
+    use std::hint::black_box;
+
+    let mut db = Db::new();
+    db.write_many("cpu", &generate(Pattern::Cpu, 131_072, 0, 1))
+        .unwrap();
+    let literal = "SELECT * FROM cpu WHERE timestamp >= 100000 AND timestamp <= 105000
+        AND value > 55 LIMIT 25";
+    let bound = "SELECT * FROM cpu WHERE timestamp >= ? AND timestamp <= ? AND value > ? LIMIT ?";
+    let params = [
+        SelectParam::Integer(100_000),
+        SelectParam::Integer(105_000),
+        SelectParam::Real(55.0),
+        SelectParam::Integer(25),
+    ];
+    let statement = SelectStatement::parse(bound, &params).unwrap();
+    let literal_result = db.select(literal).unwrap();
+    let parameter_result = statement.execute(&db).unwrap();
+    let (SelectRows::TimestampValue(expected), SelectRows::TimestampValue(actual)) =
+        (literal_result.rows, parameter_result.rows)
+    else {
+        panic!("expected point rows");
+    };
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 25);
+    assert_eq!(
+        parameter_result.stats.blocks_decoded,
+        literal_result.stats.blocks_decoded
+    );
+
+    measure_query("parse SELECT with literals", 40_000, || {
+        SelectStatement::parse(black_box(literal), &[]).unwrap()
+    });
+    measure_query("parse SELECT with four parameters", 40_000, || {
+        SelectStatement::parse(black_box(bound), black_box(&params)).unwrap()
+    });
+    measure_query("execute SELECT with literals", 700, || {
+        db.select(black_box(literal)).unwrap()
+    });
+    measure_query("execute SELECT with four parameters", 700, || {
+        db.select_with_params(black_box(bound), black_box(&params))
+            .unwrap()
+    });
+    measure_query("execute a previously parsed SELECT", 700, || {
+        black_box(&statement).execute(&db).unwrap()
+    });
 }
 
 #[test]
@@ -575,6 +1659,7 @@ fn snapshots_legacy_v1_v2_and_corruption() {
 
 #[test]
 fn wal_durability_locking_and_corruption() {
+    let _guard = WAL_REOPEN.write().unwrap();
     let dir = TempDir::new("wal");
     let (path, wp) = (dir.p("db.shrunk"), dir.p("db.shrunk.wal"));
     let mut db = Db::open_rw_with_block_size(&path, 8).unwrap();
@@ -610,6 +1695,7 @@ fn wal_durability_locking_and_corruption() {
 
 #[test]
 fn lifecycle_and_cli_end_to_end() {
+    let _guard = WAL_REOPEN.write().unwrap();
     let dir = TempDir::new("life");
     let path = dir.p("life.shrunk");
     let mut db = Db::open_rw_with_block_size(&path, 4).unwrap();
