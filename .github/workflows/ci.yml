@@ -92,6 +92,8 @@ jobs:
             cargo-service-test-${{ runner.os }}-
       - run: cargo test --all-targets --locked
       - run: cargo test --doc --locked
+      - name: Replay bounded codec and recovery seeds
+        run: cargo test --manifest-path fuzz/Cargo.toml --lib --locked
       - name: Test opt-in parallel aggregates (core)
         run: cargo test --all-targets --locked --features experimental-parallel-aggregate
       - name: Test opt-in parallel aggregates (HTTP service)

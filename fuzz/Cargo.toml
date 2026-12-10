@@ -1,0 +1,50 @@
+[package]
+name = "shrunk-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+shrunk = { path = ".." }
+tempfile = "3"
+libfuzzer-sys = { version = "0.4", optional = true }
+
+[features]
+engine = ["dep:libfuzzer-sys"]
+
+[workspace]
+
+[[bin]]
+name = "codec_decode"
+path = "fuzz_targets/codec_decode.rs"
+test = false
+doc = false
+bench = false
+required-features = ["engine"]
+
+[[bin]]
+name = "codec_roundtrip"
+path = "fuzz_targets/codec_roundtrip.rs"
+test = false
+doc = false
+bench = false
+required-features = ["engine"]
+
+[[bin]]
+name = "snapshot"
+path = "fuzz_targets/snapshot.rs"
+test = false
+doc = false
+bench = false
+required-features = ["engine"]
+
+[[bin]]
+name = "wal_recovery"
+path = "fuzz_targets/wal_recovery.rs"
+test = false
+doc = false
+bench = false
+required-features = ["engine"]
