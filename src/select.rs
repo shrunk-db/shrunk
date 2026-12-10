@@ -42,7 +42,10 @@ impl Db {
     /// (`COUNT(*)` or `SUM`, `MIN`, `MAX`, `AVG` of `value`). After
     /// `FROM series`, add optional `WHERE` comparisons joined with `AND`,
     /// `ORDER BY timestamp [ASC|DESC]` for point rows, and `LIMIT n`.
-    /// Timestamps are signed i64 milliseconds and point order defaults to ascending.
+    /// Compare timestamps with signed i64 Unix milliseconds or single-quoted UTC
+    /// literals like `'2023-11-14T22:13:20.001Z'`. UTC literals use Gregorian dates
+    /// in years 0001 through 9999 and allow either zero or three fractional digits.
+    /// Output timestamps are signed i64 milliseconds. Point order defaults to ascending.
     ///
     /// # Errors
     ///
@@ -192,10 +195,7 @@ impl<'a> Parser<'a> {
                 let column = self.word();
                 if column.eq_ignore_ascii_case("timestamp") {
                     let op = self.comparison()?;
-                    let ts = self
-                        .number()
-                        .parse::<i64>()
-                        .map_err(|_| self.error("expected a signed 64-bit integer timestamp"))?;
+                    let ts = self.timestamp()?;
                     query.filter_timestamp(op, ts);
                 } else if column.eq_ignore_ascii_case("value") {
                     let op = self.comparison()?;
@@ -316,6 +316,22 @@ impl<'a> Parser<'a> {
         Err(self.error("expected a comparison operator"))
     }
 
+    fn timestamp(&mut self) -> Result<i64> {
+        if let Some(quoted) = self.rest.trim_start().strip_prefix('\'') {
+            let (literal, tail) = quoted
+                .split_once('\'')
+                .ok_or_else(|| self.error("unterminated UTC timestamp literal"))?;
+            let ts = parse_utc_millis(literal).ok_or_else(|| {
+                self.error("expected a valid UTC timestamp YYYY-MM-DDTHH:MM:SS[.mmm]Z")
+            })?;
+            self.rest = tail;
+            return Ok(ts);
+        }
+        self.number().parse().map_err(|_| {
+            self.error("expected a signed 64-bit integer or single-quoted UTC timestamp")
+        })
+    }
+
     fn word(&mut self) -> &'a str {
         self.take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
     }
@@ -372,4 +388,57 @@ impl<'a> Parser<'a> {
         let offset = self.len - self.rest.trim_start().len();
         Error::InvalidInput(format!("SELECT at byte {offset}: {expected}"))
     }
+}
+
+fn parse_utc_millis(literal: &str) -> Option<i64> {
+    let (date, millis) = match literal.as_bytes() {
+        [date @ .., b'Z'] if date.len() == 19 => (date, 0),
+        [date @ .., b'.', a, b, c, b'Z'] if date.len() == 19 => (date, decimal(&[*a, *b, *c])?),
+        _ => return None,
+    };
+    if date[4] != b'-'
+        || date[7] != b'-'
+        || date[10] != b'T'
+        || date[13] != b':'
+        || date[16] != b':'
+    {
+        return None;
+    }
+    let year = decimal(&date[..4])?;
+    let month = decimal(&date[5..7])?;
+    let day = decimal(&date[8..10])?;
+    let hour = decimal(&date[11..13])?;
+    let minute = decimal(&date[14..16])?;
+    let second = decimal(&date[17..19])?;
+    if year == 0 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    const MONTH_STARTS: [i64; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_start = MONTH_STARTS[(month - 1) as usize];
+    let month_days =
+        MONTH_STARTS[month as usize] - month_start + i64::from(leap_year && month == 2);
+    if !(1..=month_days).contains(&day) {
+        return None;
+    }
+    let days = days_before_year(year) - days_before_year(1970)
+        + month_start
+        + i64::from(leap_year && month > 2)
+        + day
+        - 1;
+    Some(days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis)
+}
+
+fn decimal(bytes: &[u8]) -> Option<i64> {
+    bytes.iter().try_fold(0, |value, &digit| {
+        digit
+            .is_ascii_digit()
+            .then(|| value * 10 + i64::from(digit - b'0'))
+    })
+}
+
+fn days_before_year(year: i64) -> i64 {
+    let completed = year - 1;
+    365 * completed + completed / 4 - completed / 100 + completed / 400
 }

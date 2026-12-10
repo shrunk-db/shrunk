@@ -88,11 +88,43 @@ CLI example above. It can project timestamp and value columns or return a
 single aggregate. Use `WHERE` to combine comparisons with `AND`, and
 `ORDER BY timestamp DESC LIMIT n` to find the latest matching points.
 
+Timestamp comparisons accept signed 64-bit Unix milliseconds or single-quoted
+UTC literals such as `'2023-11-14T22:13:20Z'` and `'2023-11-14T22:13:20.001Z'`.
+Use `YYYY-MM-DDTHH:MM:SS[.mmm]Z` with uppercase `T` and `Z`. Dates follow the
+Gregorian calendar extended to years 0001 through 9999. If present, the
+fraction contains exactly three digits. UTC offsets and leap seconds are
+rejected. Returned timestamps are always integer milliseconds.
+
 The statement may be up to 64 KiB with up to 64 comparisons. `LIMIT 0`
 returns zero rows. Rows use space-separated columns by default. `--csv`
 adds a header and uses commas, and `--explain` writes query statistics to
 stderr. See the [SELECT query microbenchmark](Testing.md#select-query-microbenchmark)
 for the block-skip and metadata fast paths.
+
+#### Paginating point rows
+
+Pair `ORDER BY timestamp` with `LIMIT` and include the timestamp in the
+projection. For the next page, use the last returned timestamp as an exclusive
+bound with `timestamp < last_timestamp` for descending order or
+`timestamp > last_timestamp` for ascending order. Keep the same order and
+filters throughout. Each timestamp is unique within a series, so it is
+sufficient as the cursor.
+
+```sh
+db=$(mktemp -d)/cpu.db
+shrunk seed "$db" --series cpu --points 5 --start 1700000000000 --interval 1000
+shrunk select "$db" "SELECT * FROM cpu WHERE timestamp >= '2023-11-14T22:13:20Z'
+  ORDER BY timestamp DESC LIMIT 2" --csv
+# The first page ends at 1700000003000.
+shrunk select "$db" "SELECT * FROM cpu WHERE timestamp >= '2023-11-14T22:13:20Z'
+  AND timestamp < 1700000003000 ORDER BY timestamp DESC LIMIT 2" --csv
+```
+
+Stop after a page with fewer rows than the limit. To read a fixed view across
+pages, run them against the same unchanged `Db` handle. Separate CLI calls open
+the database anew. On a changing series, deletions can remove points from later
+pages. New appends can appear on later ascending pages, while a descending
+continuation excludes points newer than its cursor.
 
 ## Library
 
