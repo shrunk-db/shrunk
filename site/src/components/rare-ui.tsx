@@ -170,12 +170,23 @@ export function CodeBlock({ code, language, filename, highlightLines = [] }: { c
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const hl = new Set(highlightLines);
   useEffect(() => () => clearTimeout(timer.current), []);
+  const copy = async () => {
+    if (!navigator.clipboard?.writeText) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      clearTimeout(timer.current);
+      timer.current = setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopied(false);
+    }
+  };
   return (
     <div className="overflow-hidden rounded-2xl border border-white/[0.09] bg-[#0B1016] text-left">
       <div className="flex h-10 items-center justify-between border-b border-white/[0.08] bg-white/[0.025] px-3.5">
         <span className="font-mono text-xs text-white/60">{filename}</span>
         <button type="button" aria-label={copied ? "Copied" : "Copy code"}
-          onClick={() => { void navigator.clipboard?.writeText(code); setCopied(true); clearTimeout(timer.current); timer.current = setTimeout(() => setCopied(false), 1800); }}
+          onClick={() => void copy()}
           className={`grid size-7 cursor-pointer place-items-center rounded-lg transition-colors ${copied ? "bg-[#3EE6B5]/15 text-[#3EE6B5]" : "text-white/45 hover:bg-white/[0.08] hover:text-white"}`}>
           {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
         </button>
