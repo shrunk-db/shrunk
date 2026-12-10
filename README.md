@@ -124,6 +124,8 @@ the label on the box.
   an ALP-inspired codec on synthetic and Beijing PM2.5 data.
 - [Compression notes](docs/COMPRESSION.md): measured codec results, research
   verdicts, and trade-offs.
+- [Predictor sampling experiment](docs/research/predictor-sampling.md) measures
+  admission policies against exhaustive selection.
 - [Pre-hardening baseline](docs/BASELINE.md): the numbers this work started
   from.
 - [Decimal erasure experiment](docs/research/erasure-xor.md) measures

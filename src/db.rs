@@ -18,6 +18,10 @@ use crate::Point;
 #[path = "aggregate_parallel.rs"]
 mod aggregate_parallel;
 
+#[cfg(test)]
+#[path = "predictor_sampling_bench.rs"]
+mod predictor_sampling_bench;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 const fn magic_for(v: u16) -> [u8; 8] {

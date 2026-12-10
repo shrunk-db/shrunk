@@ -223,10 +223,10 @@ not pay the extra bit per new window.
 
 ### Per-block codec selection experiment
 
-Run `cargo run --release --locked --features selection-bench --example selection`.
-The example times complete block construction, including identical metadata scans
-and Raw fallback. The exhaustive variant disables the three production gates,
-retains candidate tie order, and ignores inapplicable encoders. At 65,536
+The original experiment timed complete block construction, including identical
+metadata scans and Raw fallback. The exhaustive variant disabled the three
+production gates, retained candidate tie order, and ignored inapplicable
+encoders. At 65,536
 points per series and 1,024 points per block, measured on an Intel i5-8265U
 under Linux x86_64 with rustc 1.99.1:
 
@@ -241,8 +241,9 @@ under Linux x86_64 with rustc 1.99.1:
 The totals include the block header and checksum. The shared file and series
 headers cancel in the byte difference. Timing is the median of six alternating
 runs after one warm-up, on a shared laptop. The decimal and irregular inputs
-have the same values at different timestamps. These misses justify testing a
-more selective admission rule on independent traces before changing defaults.
+have the same values at different timestamps. The follow-up isolates predictor
+sampling from the other gates and compares additional synthetic and real inputs.
+[Predictor sampling experiment](research/predictor-sampling.md).
 
 ### WZS — prototyped, not integrated
 

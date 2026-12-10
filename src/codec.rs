@@ -466,7 +466,14 @@ fn dolphin_enc(pts: &[Point]) -> Vec<u8> {
 
 pub(crate) fn predictor_is_promising(pts: &[Point]) -> bool {
     let n = pts.len().min(PREDICTOR_SAMPLE_POINTS);
-    n >= 8 && pred_enc(&pts[..n]).len() < gr_enc(&pts[..n], None).len()
+    n >= 8 && {
+        let (predictor, greedy_gr) = predictor_sample_sizes(&pts[..n]);
+        predictor < greedy_gr
+    }
+}
+
+pub(crate) fn predictor_sample_sizes(sample: &[Point]) -> (usize, usize) {
+    (pred_enc(sample).len(), gr_enc(sample, None).len())
 }
 
 fn with_pred<T>(run: impl FnOnce(&mut [u64], &mut [u64]) -> T) -> T {
