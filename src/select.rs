@@ -1,10 +1,14 @@
 //! Parser and execution for the read-only SELECT grammar.
 
+use std::fmt;
+
+use crate::block::Block;
 use crate::db::ScanRange;
 use crate::{Agg, Db, Error, Point, Predicate, QueryStats, Result};
 
 const MAX_SELECT_BYTES: usize = 64 * 1024;
 const MAX_SELECT_COMPARISONS: usize = 64;
+const MAX_WHERE_DEPTH: usize = 32;
 
 /// Projected rows and storage work performed by a SELECT statement.
 #[derive(Debug)]
@@ -25,9 +29,14 @@ pub enum SelectRows {
         /// `None` means LIMIT 0. A NULL result is represented by `Some(SelectValue::Null)`.
         value: Option<SelectValue>,
     },
+    /// A bucket start timestamp and aggregate value for each group, in timestamp order.
+    Buckets {
+        function: Agg,
+        rows: Vec<(i64, SelectValue)>,
+    },
 }
 
-/// The cell in a single-row aggregate result.
+/// The value in an aggregate result, including a bucket aggregate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SelectValue {
     Count(u64),
@@ -35,20 +44,51 @@ pub enum SelectValue {
     Null,
 }
 
+impl SelectValue {
+    fn from_aggregate(function: Agg, value: Option<f64>) -> Self {
+        if function == Agg::Count {
+            // The database's block budget keeps total points below f64's
+            // exact integer limit.
+            Self::Count(value.unwrap_or(0.0) as u64)
+        } else {
+            value.map_or(Self::Null, Self::Number)
+        }
+    }
+}
+
+impl fmt::Display for SelectValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Count(v) => v.fmt(f),
+            Self::Number(v) => v.fmt(f),
+            Self::Null => f.write_str("null"),
+        }
+    }
+}
+
 impl Db {
     /// Executes a read-only SELECT over one series.
     ///
     /// Project `*`, `timestamp`, `value`, both columns, or a single aggregate
     /// (`COUNT(*)` or `SUM`, `MIN`, `MAX`, `AVG` of `value`). After
-    /// `FROM series`, add optional `WHERE` comparisons joined with `AND`,
-    /// `ORDER BY timestamp [ASC|DESC]` for point rows, and `LIMIT n`.
-    /// Timestamps are signed i64 milliseconds and point order defaults to ascending.
+    /// `FROM series`, add optional `WHERE` comparisons joined with `AND` or `OR`.
+    /// `AND` binds before `OR`. Parentheses override that precedence. Compare
+    /// timestamps with signed i64 Unix milliseconds or single-quoted UTC
+    /// literals like `'2023-11-14T22:13:20.001Z'`. UTC literals use Gregorian dates
+    /// in years 0001 through 9999 and allow either zero or three fractional digits.
+    ///
+    /// Use `GROUP BY time_bucket(width_ms)` for aggregates or
+    /// `ORDER BY timestamp [ASC|DESC]` for point rows. A final `LIMIT n` caps
+    /// emitted rows. Grouped rows carry each nonempty bucket's start timestamp
+    /// in ascending order. Point rows also default to ascending order.
+    /// Output timestamps are signed i64 milliseconds.
     ///
     /// # Errors
     ///
     /// Returns an error on unsupported syntax, unknown series, corrupt data, or
-    /// a point result that exceeds the query point budget. Statements can be up
-    /// to 64 KiB long and contain up to 64 comparisons.
+    /// a result that exceeds the query row budget. Statements can be up to
+    /// 64 KiB long and contain up to 64 comparisons and 32 levels of nested
+    /// WHERE parentheses.
     pub fn select(&self, sql: &str) -> Result<SelectResult> {
         if sql.len() > MAX_SELECT_BYTES {
             return Err(Error::Limit("SELECT statement exceeds 64 KiB".into()));
@@ -60,6 +100,7 @@ impl Db {
             predicates: &query.predicates,
             excluded: &query.excluded,
             descending: query.descending,
+            residual: &query.residual,
         };
         let series = &query.series;
         let limit = query.limit;
@@ -82,17 +123,22 @@ impl Db {
                 (SelectRows::ValueTimestamp(rows), stats)
             }
             Projection::Aggregate(function) => {
-                let result = self.aggregate_scan(series, range, function, limit == Some(0))?;
-                let value = if limit == Some(0) {
-                    None
-                } else if function == Agg::Count {
-                    // The database's block budget keeps total points below f64's
-                    // exact integer limit.
-                    Some(SelectValue::Count(result.value.unwrap_or(0.0) as u64))
+                if let Some(width) = query.bucket_width {
+                    let (rows, stats) = self.aggregate_buckets(
+                        series,
+                        range,
+                        width,
+                        function,
+                        limit.unwrap_or(usize::MAX),
+                        |ts, value| Some((ts, SelectValue::from_aggregate(function, value))),
+                    )?;
+                    (SelectRows::Buckets { function, rows }, stats)
                 } else {
-                    Some(result.value.map_or(SelectValue::Null, SelectValue::Number))
-                };
-                (SelectRows::Aggregate { function, value }, result.stats)
+                    let result = self.aggregate_scan(series, range, function, limit == Some(0))?;
+                    let value = (limit != Some(0))
+                        .then(|| SelectValue::from_aggregate(function, result.value));
+                    (SelectRows::Aggregate { function, value }, result.stats)
+                }
             }
         };
         Ok(SelectResult { rows, stats })
@@ -114,25 +160,172 @@ struct Select {
     end: i64,
     predicates: Vec<Predicate>,
     excluded: Vec<i64>,
+    residual: Vec<WhereExpr>,
     descending: bool,
+    bucket_width: Option<i64>,
     limit: Option<usize>,
 }
 
 impl Select {
-    fn filter_timestamp(&mut self, op: Comparison, ts: i64) {
-        match (op, ts) {
-            (Comparison::Gt, i64::MAX) | (Comparison::Lt, i64::MIN) => {
-                (self.start, self.end) = (1, 0);
+    fn filter(&mut self, expr: WhereExpr) {
+        match expr {
+            WhereExpr::Time(bounds) => self.intersect_time(bounds),
+            WhereExpr::ExcludeTime(ts) => self.excluded.push(ts),
+            WhereExpr::Value(predicate) => self.predicates.push(predicate),
+            WhereExpr::And(children) => {
+                for child in children {
+                    self.filter(child);
+                }
             }
-            (Comparison::Eq, _) => {
-                self.start = self.start.max(ts);
-                self.end = self.end.min(ts);
+            WhereExpr::Or(_) => {
+                self.intersect_time(expr.time_bounds());
+                self.residual.push(expr);
             }
-            (Comparison::Ne, _) => self.excluded.push(ts),
-            (Comparison::Gt, _) => self.start = self.start.max(ts + 1),
-            (Comparison::Ge, _) => self.start = self.start.max(ts),
-            (Comparison::Lt, _) => self.end = self.end.min(ts - 1),
-            (Comparison::Le, _) => self.end = self.end.min(ts),
+        }
+    }
+
+    fn intersect_time(&mut self, bounds: TimeBounds) {
+        self.start = self.start.max(bounds.start);
+        self.end = self.end.min(bounds.end);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TimeBounds {
+    start: i64,
+    end: i64,
+}
+
+impl TimeBounds {
+    const ALL: Self = Self::new(i64::MIN, i64::MAX);
+    const EMPTY: Self = Self::new(1, 0);
+
+    const fn new(start: i64, end: i64) -> Self {
+        Self { start, end }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self::new(self.start.max(other.start), self.end.min(other.end))
+    }
+
+    fn hull(self, other: Self) -> Self {
+        if self.start > self.end {
+            other
+        } else if other.start > other.end {
+            self
+        } else {
+            Self::new(self.start.min(other.start), self.end.max(other.end))
+        }
+    }
+}
+
+pub(crate) enum WhereExpr {
+    Time(TimeBounds),
+    ExcludeTime(i64),
+    Value(Predicate),
+    And(Vec<Self>),
+    Or(Vec<Self>),
+}
+
+// Ordered from strongest rejection to strongest acceptance. AND uses min
+// and OR uses max, considering only what each branch proves for the block.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BlockMatch {
+    NoneByTime,
+    NoneByValue,
+    Partial,
+    All,
+}
+
+impl WhereExpr {
+    // An OR can leave gaps inside this hull. The residual keeps those gaps
+    // and any value comparisons conditional on their original branch.
+    fn time_bounds(&self) -> TimeBounds {
+        match self {
+            Self::Time(bounds) => *bounds,
+            Self::ExcludeTime(_) | Self::Value(_) => TimeBounds::ALL,
+            Self::And(children) => children.iter().fold(TimeBounds::ALL, |bounds, expr| {
+                bounds.intersect(expr.time_bounds())
+            }),
+            Self::Or(children) => children.iter().fold(TimeBounds::EMPTY, |bounds, expr| {
+                bounds.hull(expr.time_bounds())
+            }),
+        }
+    }
+
+    pub(crate) fn matches(&self, point: Point) -> bool {
+        match self {
+            Self::Time(bounds) => bounds.start <= point.ts && point.ts <= bounds.end,
+            Self::ExcludeTime(ts) => point.ts != *ts,
+            Self::Value(pred) => pred.matches(point.value),
+            Self::And(children) => children.iter().all(|expr| expr.matches(point)),
+            Self::Or(children) => children.iter().any(|expr| expr.matches(point)),
+        }
+    }
+
+    pub(crate) fn block_and(expressions: &[Self], block: &Block) -> BlockMatch {
+        let mut result = BlockMatch::All;
+        for expr in expressions {
+            result = result.min(expr.block_match(block));
+            if result == BlockMatch::NoneByTime {
+                break;
+            }
+        }
+        result
+    }
+
+    fn block_match(&self, b: &Block) -> BlockMatch {
+        use BlockMatch::*;
+
+        match self {
+            Self::Time(bounds) => {
+                if bounds.start > bounds.end || b.t_max < bounds.start || b.t_min > bounds.end {
+                    NoneByTime
+                } else if bounds.start <= b.t_min && b.t_max <= bounds.end {
+                    All
+                } else {
+                    Partial
+                }
+            }
+            Self::ExcludeTime(ts) => {
+                if b.t_min == *ts && b.t_max == *ts {
+                    NoneByTime
+                } else if *ts < b.t_min || *ts > b.t_max {
+                    All
+                } else {
+                    Partial
+                }
+            }
+            Self::Value(pred) => {
+                if !pred.may_match(b) {
+                    NoneByValue
+                } else if b.has_nan {
+                    Partial
+                } else {
+                    let all = match *pred {
+                        Predicate::Gt(_) | Predicate::Ge(_) => pred.matches(b.v_min),
+                        Predicate::Lt(_) | Predicate::Le(_) => pred.matches(b.v_max),
+                        Predicate::Eq(_) => pred.matches(b.v_min) && pred.matches(b.v_max),
+                        Predicate::Ne(value) => value < b.v_min || value > b.v_max,
+                    };
+                    if all {
+                        All
+                    } else {
+                        Partial
+                    }
+                }
+            }
+            Self::And(children) => Self::block_and(children, b),
+            Self::Or(children) => {
+                let mut result = NoneByTime;
+                for expr in children {
+                    result = result.max(expr.block_match(b));
+                    if result == All {
+                        break;
+                    }
+                }
+                result
+            }
         }
     }
 }
@@ -147,6 +340,22 @@ enum Comparison {
 }
 
 impl Comparison {
+    fn timestamp_predicate(self, ts: i64) -> WhereExpr {
+        let bounds = match self {
+            Self::Eq => TimeBounds::new(ts, ts),
+            Self::Ne => return WhereExpr::ExcludeTime(ts),
+            Self::Gt => ts
+                .checked_add(1)
+                .map_or(TimeBounds::EMPTY, |start| TimeBounds::new(start, i64::MAX)),
+            Self::Ge => TimeBounds::new(ts, i64::MAX),
+            Self::Lt => ts
+                .checked_sub(1)
+                .map_or(TimeBounds::EMPTY, |end| TimeBounds::new(i64::MIN, end)),
+            Self::Le => TimeBounds::new(i64::MIN, ts),
+        };
+        WhereExpr::Time(bounds)
+    }
+
     fn value_predicate(self, value: f64) -> Predicate {
         match self {
             Self::Eq => Predicate::Eq(value),
@@ -162,6 +371,7 @@ impl Comparison {
 struct Parser<'a> {
     len: usize,
     rest: &'a str,
+    comparisons: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -169,6 +379,7 @@ impl<'a> Parser<'a> {
         Self {
             len: sql.len(),
             rest: sql,
+            comparisons: 0,
         }
     }
 
@@ -184,40 +395,31 @@ impl<'a> Parser<'a> {
             end: i64::MAX,
             predicates: Vec::new(),
             excluded: Vec::new(),
+            residual: Vec::new(),
             descending: false,
+            bucket_width: None,
             limit: None,
         };
         if self.take_keyword("WHERE") {
-            for comparison in 0..MAX_SELECT_COMPARISONS {
-                let column = self.word();
-                if column.eq_ignore_ascii_case("timestamp") {
-                    let op = self.comparison()?;
-                    let ts = self
-                        .number()
-                        .parse::<i64>()
-                        .map_err(|_| self.error("expected a signed 64-bit integer timestamp"))?;
-                    query.filter_timestamp(op, ts);
-                } else if column.eq_ignore_ascii_case("value") {
-                    let op = self.comparison()?;
-                    let value = self
-                        .number()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                        .ok_or_else(|| self.error("expected a finite numeric value"))?;
-                    query.predicates.push(op.value_predicate(value));
-                } else {
-                    return Err(self.error("expected timestamp or value in WHERE"));
-                }
-                if !self.take_keyword("AND") {
-                    break;
-                }
-                if comparison + 1 == MAX_SELECT_COMPARISONS {
-                    return Err(Error::Limit("SELECT WHERE exceeds 64 comparisons".into()));
-                }
-            }
+            query.filter(self.where_or(0)?);
             query.excluded.sort_unstable();
             query.excluded.dedup();
+        }
+        if self.take_keyword("GROUP") {
+            if !matches!(query.projection, Projection::Aggregate(_)) {
+                return Err(self.error("GROUP BY time_bucket requires an aggregate projection"));
+            }
+            self.keyword("BY")?;
+            self.keyword("time_bucket")?;
+            self.symbol("(")?;
+            let width = self
+                .number()
+                .parse::<i64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| self.error("expected a positive 64-bit integer bucket width"))?;
+            self.symbol(")")?;
+            query.bucket_width = Some(width);
         }
         if self.take_keyword("ORDER") {
             if matches!(query.projection, Projection::Aggregate(_)) {
@@ -241,6 +443,68 @@ impl<'a> Parser<'a> {
             return Err(self.error("unexpected input after SELECT"));
         }
         Ok(query)
+    }
+
+    fn where_or(&mut self, depth: usize) -> Result<WhereExpr> {
+        let first = self.where_and(depth)?;
+        if !self.take_keyword("OR") {
+            return Ok(first);
+        }
+        let mut operands = vec![first, self.where_and(depth)?];
+        while self.take_keyword("OR") {
+            operands.push(self.where_and(depth)?);
+        }
+        Ok(WhereExpr::Or(operands))
+    }
+
+    fn where_and(&mut self, depth: usize) -> Result<WhereExpr> {
+        let first = self.where_atom(depth)?;
+        if !self.take_keyword("AND") {
+            return Ok(first);
+        }
+        let mut operands = vec![first, self.where_atom(depth)?];
+        while self.take_keyword("AND") {
+            operands.push(self.where_atom(depth)?);
+        }
+        Ok(WhereExpr::And(operands))
+    }
+
+    fn where_atom(&mut self, depth: usize) -> Result<WhereExpr> {
+        if !self.take("(") {
+            return self.where_comparison();
+        }
+        if depth == MAX_WHERE_DEPTH {
+            return Err(Error::Limit(
+                "SELECT WHERE exceeds 32 levels of nesting".into(),
+            ));
+        }
+        let expr = self.where_or(depth + 1)?;
+        self.symbol(")")?;
+        Ok(expr)
+    }
+
+    fn where_comparison(&mut self) -> Result<WhereExpr> {
+        if self.comparisons == MAX_SELECT_COMPARISONS {
+            return Err(Error::Limit("SELECT WHERE exceeds 64 comparisons".into()));
+        }
+        self.comparisons += 1;
+        let column = self.word();
+        if column.eq_ignore_ascii_case("timestamp") {
+            let op = self.comparison()?;
+            let ts = self.timestamp()?;
+            Ok(op.timestamp_predicate(ts))
+        } else if column.eq_ignore_ascii_case("value") {
+            let op = self.comparison()?;
+            let value = self
+                .number()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| self.error("expected a finite numeric value"))?;
+            Ok(WhereExpr::Value(op.value_predicate(value)))
+        } else {
+            Err(self.error("expected timestamp or value in WHERE"))
+        }
     }
 
     fn projection(&mut self) -> Result<Projection> {
@@ -316,6 +580,22 @@ impl<'a> Parser<'a> {
         Err(self.error("expected a comparison operator"))
     }
 
+    fn timestamp(&mut self) -> Result<i64> {
+        if let Some(quoted) = self.rest.trim_start().strip_prefix('\'') {
+            let (literal, tail) = quoted
+                .split_once('\'')
+                .ok_or_else(|| self.error("unterminated UTC timestamp literal"))?;
+            let ts = parse_utc_millis(literal).ok_or_else(|| {
+                self.error("expected a valid UTC timestamp YYYY-MM-DDTHH:MM:SS[.mmm]Z")
+            })?;
+            self.rest = tail;
+            return Ok(ts);
+        }
+        self.number().parse().map_err(|_| {
+            self.error("expected a signed 64-bit integer or single-quoted UTC timestamp")
+        })
+    }
+
     fn word(&mut self) -> &'a str {
         self.take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
     }
@@ -372,4 +652,57 @@ impl<'a> Parser<'a> {
         let offset = self.len - self.rest.trim_start().len();
         Error::InvalidInput(format!("SELECT at byte {offset}: {expected}"))
     }
+}
+
+fn parse_utc_millis(literal: &str) -> Option<i64> {
+    let (date, millis) = match literal.as_bytes() {
+        [date @ .., b'Z'] if date.len() == 19 => (date, 0),
+        [date @ .., b'.', a, b, c, b'Z'] if date.len() == 19 => (date, decimal(&[*a, *b, *c])?),
+        _ => return None,
+    };
+    if date[4] != b'-'
+        || date[7] != b'-'
+        || date[10] != b'T'
+        || date[13] != b':'
+        || date[16] != b':'
+    {
+        return None;
+    }
+    let year = decimal(&date[..4])?;
+    let month = decimal(&date[5..7])?;
+    let day = decimal(&date[8..10])?;
+    let hour = decimal(&date[11..13])?;
+    let minute = decimal(&date[14..16])?;
+    let second = decimal(&date[17..19])?;
+    if year == 0 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    const MONTH_STARTS: [i64; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_start = MONTH_STARTS[(month - 1) as usize];
+    let month_days =
+        MONTH_STARTS[month as usize] - month_start + i64::from(leap_year && month == 2);
+    if !(1..=month_days).contains(&day) {
+        return None;
+    }
+    let days = days_before_year(year) - days_before_year(1970)
+        + month_start
+        + i64::from(leap_year && month > 2)
+        + day
+        - 1;
+    Some(days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis)
+}
+
+fn decimal(bytes: &[u8]) -> Option<i64> {
+    bytes.iter().try_fold(0, |value, &digit| {
+        digit
+            .is_ascii_digit()
+            .then(|| value * 10 + i64::from(digit - b'0'))
+    })
+}
+
+fn days_before_year(year: i64) -> i64 {
+    let completed = year - 1;
+    365 * completed + completed / 4 - completed / 100 + completed / 400
 }

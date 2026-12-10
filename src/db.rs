@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::block::{Block, Payload, BLOCK_HEADER_BYTES, MAX_BLOCK_POINTS, MAX_PAYLOAD_BYTES};
 use crate::codec::Codec;
 use crate::crc::crc32;
+use crate::select::{BlockMatch, WhereExpr};
 use crate::wal::{self, Wal};
 use crate::Point;
 
@@ -255,6 +256,8 @@ pub(crate) struct ScanRange<'a> {
     // Sorted timestamp exclusions from comparisons such as timestamp <> 10.
     pub excluded: &'a [i64],
     pub descending: bool,
+    // Disjunctions that still need checking after the conjunctive bounds and filters.
+    pub residual: &'a [WhereExpr],
 }
 
 impl<'a> ScanRange<'a> {
@@ -265,15 +268,29 @@ impl<'a> ScanRange<'a> {
             predicates,
             excluded: &[],
             descending: false,
+            residual: &[],
         }
     }
 
     fn covers(self, b: &Block) -> bool {
         let first = self.excluded.partition_point(|ts| *ts < b.t_min);
-        self.start <= b.t_min
+        self.predicates.is_empty()
+            && self.start <= b.t_min
             && b.t_max <= self.end
             && self.excluded.get(first).is_none_or(|ts| *ts > b.t_max)
+            && WhereExpr::block_and(self.residual, b) == BlockMatch::All
     }
+}
+
+enum ScanInput<'a> {
+    Block(&'a Block),
+    Point(Point),
+}
+
+enum ScanStep {
+    Continue,
+    FoldedBlock,
+    Stop,
 }
 
 #[derive(Debug)]
@@ -391,7 +408,7 @@ impl Series {
         mut visit: F,
     ) -> Result<(QueryStats, bool)>
     where
-        F: FnMut(Option<&Block>, Option<Point>) -> Result<bool>,
+        F: FnMut(ScanInput<'_>) -> Result<ScanStep>,
     {
         let mut st = QueryStats {
             blocks_total: self.blocks.len(),
@@ -419,10 +436,13 @@ impl Series {
             &self.blocks[self.blocks.partition_point(|b| b.t_max < start)..]
         };
         st.blocks_skipped_time = st.blocks_total - candidates.len();
+        let step_point = |visit: &mut F, p| {
+            visit(ScanInput::Point(p)).map(|step| matches!(step, ScanStep::Stop))
+        };
         let scan_pending = |visit: &mut F| {
             let pending = self.pending_from(start);
             let points = &pending[..pending.partition_point(|p| p.ts <= end)];
-            scan_points(points.iter().copied(), range, |p| visit(None, Some(p)))
+            scan_points(points.iter().copied(), range, |p| step_point(visit, p))
         };
         let mut stopped = descending && scan_pending(&mut visit)?;
         let mut blocks = candidates.iter();
@@ -434,12 +454,27 @@ impl Series {
                 st.blocks_skipped_time += blocks.len() + 1;
                 break;
             }
-            st.blocks_visited += 1;
-            if visit(Some(b), None)? {
-                st.fast_blocks += 1;
+            match visit(ScanInput::Block(b))? {
+                ScanStep::Stop => {
+                    stopped = true;
+                    break;
+                }
+                ScanStep::FoldedBlock => {
+                    st.blocks_visited += 1;
+                    st.fast_blocks += 1;
+                    continue;
+                }
+                ScanStep::Continue => {}
+            }
+            let residual_match = WhereExpr::block_and(range.residual, b);
+            if residual_match == BlockMatch::NoneByTime {
+                st.blocks_skipped_time += 1;
                 continue;
             }
-            if predicates.iter().any(|p| !p.may_match(b)) {
+            st.blocks_visited += 1;
+            if residual_match == BlockMatch::NoneByValue
+                || predicates.iter().any(|p| !p.may_match(b))
+            {
                 st.blocks_skipped_value += 1;
                 continue;
             }
@@ -447,7 +482,7 @@ impl Series {
             st.blocks_decoded += 1;
             st.points_decoded += pts.len();
             st.bytes_decoded += b.payload.len();
-            stopped = scan_points(pts.into_iter(), range, |p| visit(None, Some(p)))?;
+            stopped = scan_points(pts.into_iter(), range, |p| step_point(&mut visit, p))?;
         }
         if !stopped && !descending {
             stopped = scan_pending(&mut visit)?;
@@ -477,6 +512,7 @@ fn scan_points(
             && p.ts <= range.end
             && range.excluded.binary_search(&p.ts).is_err()
             && range.predicates.iter().all(|pr| pr.matches(p.value))
+            && range.residual.iter().all(|expr| expr.matches(p))
             && visit(p)?
         {
             return Ok(true);
@@ -663,10 +699,16 @@ impl Db {
         let s = self.get_series(series)?;
         let limit = limit.unwrap_or(usize::MAX);
         let mut out = Vec::new();
-        let (stats, _) = s.scan(range, limit == 0, |_, pt| {
-            let Some(p) = pt else { return Ok(false) };
+        let (stats, _) = s.scan(range, limit == 0, |input| {
+            let ScanInput::Point(p) = input else {
+                return Ok(ScanStep::Continue);
+            };
             push_limited(&mut out, project(p))?;
-            Ok(out.len() >= limit)
+            if out.len() == limit {
+                Ok(ScanStep::Stop)
+            } else {
+                Ok(ScanStep::Continue)
+            }
         })?;
         Ok((out, stats))
     }
@@ -695,13 +737,18 @@ impl Db {
         limit_zero: bool,
     ) -> Result<AggResult> {
         let s = self.get_series(series)?;
-        let predicates = range.predicates;
         let mut acc = AggAcc::default();
         #[cfg(all(unix, feature = "experimental-parallel-aggregate"))]
         let (start, end) = (range.start, range.end);
         #[cfg(all(unix, feature = "experimental-parallel-aggregate"))]
-        let parallel_pred = match predicates {
-            [pr] if start <= end && range.excluded.is_empty() && !limit_zero => Some(*pr),
+        let parallel_pred = match range.predicates {
+            [pr] if start <= end
+                && range.excluded.is_empty()
+                && range.residual.is_empty()
+                && !limit_zero =>
+            {
+                Some(*pr)
+            }
             _ => None,
         };
         #[cfg(all(unix, feature = "experimental-parallel-aggregate"))]
@@ -725,13 +772,15 @@ impl Db {
                 });
             }
         }
-        let (stats, _) = s.scan(range, limit_zero, |blk, pt| {
-            if let Some(b) = blk {
-                Ok(predicates.is_empty() && range.covers(b) && acc.fold_block(agg, b))
-            } else {
-                acc.fold(agg, pt.unwrap().value);
-                Ok(false)
+        let (stats, _) = s.scan(range, limit_zero, |input| {
+            match input {
+                ScanInput::Block(b) if range.covers(b) && acc.fold_block(agg, b) => {
+                    return Ok(ScanStep::FoldedBlock);
+                }
+                ScanInput::Point(p) => acc.fold(agg, p.value),
+                ScanInput::Block(_) => {}
             }
+            Ok(ScanStep::Continue)
         })?;
         Ok(AggResult {
             value: acc.finish(agg),
@@ -774,59 +823,78 @@ impl Db {
         agg: Agg,
         limit: usize,
     ) -> Result<QueryResult> {
-        if iv <= 0 {
+        let range = ScanRange::new(start, end, &[]);
+        let (points, stats) =
+            self.aggregate_buckets(series, range, iv, agg, limit, |ts, value| {
+                value.map(|v| Point::new(ts, v))
+            })?;
+        Ok(QueryResult { points, stats })
+    }
+
+    pub(crate) fn aggregate_buckets<T>(
+        &self,
+        series: &str,
+        range: ScanRange<'_>,
+        width: i64,
+        agg: Agg,
+        limit: usize,
+        project: impl Fn(i64, Option<f64>) -> Option<T>,
+    ) -> Result<(Vec<T>, QueryStats)> {
+        if width <= 0 {
             return Err(Error::InvalidInput("interval must be positive".into()));
         }
+        debug_assert!(!range.descending);
         let s = self.get_series(series)?;
-        let (mut cur, mut pts) = (None::<(i128, AggAcc)>, Vec::new());
-        let bstart = |ts: i64| i128::from(ts).div_euclid(i128::from(iv)) * i128::from(iv);
-        let flush_cur = |cur: &mut Option<(i128, AggAcc)>, pts: &mut Vec<Point>| -> Result<()> {
-            if let Some((st, acc)) = cur.take() {
-                if let Some(v) = acc.finish(agg) {
-                    push_limited(pts, Point::new(st.max(i128::from(i64::MIN)) as i64, v))?;
+        let mut current = None::<(i64, AggAcc)>;
+        let mut rows = Vec::new();
+        let flush = |current: &mut Option<(i64, AggAcc)>, rows: &mut Vec<T>| -> Result<()> {
+            if let Some((key, acc)) = current.take() {
+                // The earliest bucket may begin below i64::MIN.
+                if let Some(row) = project(key.saturating_mul(width), acc.finish(agg)) {
+                    push_limited(rows, row)?;
                 }
             }
             Ok(())
         };
-        let at = |ts: i64, cur: &mut Option<(i128, AggAcc)>, pts: &mut Vec<Point>| -> Result<()> {
-            let st = bstart(ts);
-            if cur.as_ref().is_some_and(|(s, _)| *s != st) {
-                flush_cur(cur, pts)?;
-            }
-            cur.get_or_insert_with(|| (st, AggAcc::default()));
-            Ok(())
-        };
-        let range = ScanRange::new(start, end, &[]);
-        let (stats, mut stopped) = s.scan(range, limit == 0, |blk, pt| {
-            if let Some(b) = blk {
-                let ok = pts.len() < limit
-                    && b.t_min >= start
-                    && b.t_max <= end
-                    && bstart(b.t_min) == bstart(b.t_max)
-                    && match agg {
-                        Agg::Count => true,
-                        Agg::Sum | Agg::Avg => b.sum.is_some(),
-                        Agg::Min | Agg::Max => !b.has_nan,
-                    };
-                if !ok {
-                    return Ok(false);
+        let (stats, stopped) = s.scan(range, limit == 0, |input| {
+            let ts = match input {
+                ScanInput::Block(b) => b.t_min,
+                ScanInput::Point(p) => p.ts,
+            };
+            let key = ts.div_euclid(width);
+            if current
+                .as_ref()
+                .is_some_and(|(previous, _)| *previous != key)
+            {
+                flush(&mut current, &mut rows)?;
+                if rows.len() == limit {
+                    return Ok(ScanStep::Stop);
                 }
-                at(b.t_min, &mut cur, &mut pts)?;
-                Ok(cur.as_mut().unwrap().1.fold_block(agg, b))
-            } else {
-                let p = pt.unwrap();
-                at(p.ts, &mut cur, &mut pts)?;
-                cur.as_mut().unwrap().1.fold(agg, p.value);
-                Ok(pts.len() >= limit)
             }
+
+            match input {
+                ScanInput::Block(b) => {
+                    if key == b.t_max.div_euclid(width)
+                        && range.covers(b)
+                        && current
+                            .get_or_insert_with(|| (key, AggAcc::default()))
+                            .1
+                            .fold_block(agg, b)
+                    {
+                        return Ok(ScanStep::FoldedBlock);
+                    }
+                }
+                ScanInput::Point(p) => current
+                    .get_or_insert_with(|| (key, AggAcc::default()))
+                    .1
+                    .fold(agg, p.value),
+            }
+            Ok(ScanStep::Continue)
         })?;
-        if pts.len() >= limit {
-            stopped = true;
-        }
         if !stopped {
-            flush_cur(&mut cur, &mut pts)?;
+            flush(&mut current, &mut rows)?;
         }
-        Ok(QueryResult { points: pts, stats })
+        Ok((rows, stats))
     }
 
     pub fn rollup(
