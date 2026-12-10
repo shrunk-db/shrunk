@@ -167,13 +167,19 @@ cargo test --locked --release --test shrunk select_query_benchmark -- --ignored 
 
 The benchmark writes 131,072 generated CPU points into an in-memory database
 using the default 1,024-point blocks. It reports the median per-call time from
-seven batches for a filtered forward limit, a whole-series average, and a
-latest-ten query. The comparisons use the existing Rust query and aggregate
-methods, including a full scan followed by reversing and taking ten points for
-the latest rows. Database setup is outside the timed measurements.
+seven batches for a filtered forward limit, a whole-series average, a
+latest-ten query, and a ten-row continuation at the midpoint with integer and
+UTC cursor literals. The comparisons for the original three queries use the
+existing Rust query and aggregate methods, including a full scan followed by
+reversing and taking ten points for the latest rows. Database setup is outside
+the timed measurements.
 
 The benchmark checks that the descending SELECT decodes one block and skips
 127 by its limit, while the full average uses metadata from all 128 blocks.
+Both continuation queries return the same rows, skip 64 blocks by time, decode
+one, and skip 63 by the limit. Two release runs on Linux x86-64 (Core i5-8265U,
+Rust 1.99.1) reported 14.2–14.3 µs per integer cursor query and 14.0–14.2 µs per
+UTC cursor query.
 
 ## Reproducible compression benchmarks
 

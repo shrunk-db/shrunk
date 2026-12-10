@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::block::{Block, Payload, BLOCK_HEADER_BYTES, MAX_BLOCK_POINTS, MAX_PAYLOAD_BYTES};
 use crate::codec::Codec;
 use crate::crc::crc32;
+use crate::select::{BlockMatch, WhereExpr};
 use crate::wal::{self, Wal};
 use crate::Point;
 
@@ -255,6 +256,8 @@ pub(crate) struct ScanRange<'a> {
     // Sorted timestamp exclusions from comparisons such as timestamp <> 10.
     pub excluded: &'a [i64],
     pub descending: bool,
+    // Disjunctions that still need checking after the conjunctive bounds and filters.
+    pub residual: &'a [WhereExpr],
 }
 
 impl<'a> ScanRange<'a> {
@@ -265,14 +268,17 @@ impl<'a> ScanRange<'a> {
             predicates,
             excluded: &[],
             descending: false,
+            residual: &[],
         }
     }
 
     fn covers(self, b: &Block) -> bool {
         let first = self.excluded.partition_point(|ts| *ts < b.t_min);
-        self.start <= b.t_min
+        self.predicates.is_empty()
+            && self.start <= b.t_min
             && b.t_max <= self.end
             && self.excluded.get(first).is_none_or(|ts| *ts > b.t_max)
+            && WhereExpr::block_and(self.residual, b) == BlockMatch::All
     }
 }
 
@@ -434,12 +440,19 @@ impl Series {
                 st.blocks_skipped_time += blocks.len() + 1;
                 break;
             }
+            let residual_match = WhereExpr::block_and(range.residual, b);
+            if residual_match == BlockMatch::NoneByTime {
+                st.blocks_skipped_time += 1;
+                continue;
+            }
             st.blocks_visited += 1;
             if visit(Some(b), None)? {
                 st.fast_blocks += 1;
                 continue;
             }
-            if predicates.iter().any(|p| !p.may_match(b)) {
+            if residual_match == BlockMatch::NoneByValue
+                || predicates.iter().any(|p| !p.may_match(b))
+            {
                 st.blocks_skipped_value += 1;
                 continue;
             }
@@ -477,6 +490,7 @@ fn scan_points(
             && p.ts <= range.end
             && range.excluded.binary_search(&p.ts).is_err()
             && range.predicates.iter().all(|pr| pr.matches(p.value))
+            && range.residual.iter().all(|expr| expr.matches(p))
             && visit(p)?
         {
             return Ok(true);
@@ -695,13 +709,18 @@ impl Db {
         limit_zero: bool,
     ) -> Result<AggResult> {
         let s = self.get_series(series)?;
-        let predicates = range.predicates;
         let mut acc = AggAcc::default();
         #[cfg(all(unix, feature = "experimental-parallel-aggregate"))]
         let (start, end) = (range.start, range.end);
         #[cfg(all(unix, feature = "experimental-parallel-aggregate"))]
-        let parallel_pred = match predicates {
-            [pr] if start <= end && range.excluded.is_empty() && !limit_zero => Some(*pr),
+        let parallel_pred = match range.predicates {
+            [pr] if start <= end
+                && range.excluded.is_empty()
+                && range.residual.is_empty()
+                && !limit_zero =>
+            {
+                Some(*pr)
+            }
             _ => None,
         };
         #[cfg(all(unix, feature = "experimental-parallel-aggregate"))]
@@ -727,7 +746,7 @@ impl Db {
         }
         let (stats, _) = s.scan(range, limit_zero, |blk, pt| {
             if let Some(b) = blk {
-                Ok(predicates.is_empty() && range.covers(b) && acc.fold_block(agg, b))
+                Ok(range.covers(b) && acc.fold_block(agg, b))
             } else {
                 acc.fold(agg, pt.unwrap().value);
                 Ok(false)
