@@ -1,6 +1,9 @@
 services:
   shrunk:
-    image: ${SHRUNK_IMAGE:-ghcr.io/shrunk-db/shrunk:latest}
+    # Pinned to a reviewed release digest so the default deployment cannot
+    # change underneath it. Verify and bump the digest when upgrading; see
+    # docs/Container.md "Immutable deployment image".
+    image: ${SHRUNK_IMAGE:-ghcr.io/shrunk-db/shrunk@sha256:373c87809255ec8b23b9c71660fab7624d06ad039062be0f042f44ca40755314}
     ports:
       - "127.0.0.1:8080:8080"
     environment:
