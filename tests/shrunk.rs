@@ -723,3 +723,107 @@ fn lifecycle_and_cli_end_to_end() {
         .contains(r"bad\nname"));
     assert!(!run("query", &["--series", "c", "--bogus"]).status.success());
 }
+
+#[test]
+#[ignore = "run explicitly in release mode to measure checkpoint costs"]
+fn checkpoint_after_small_append() {
+    use std::time::Instant;
+
+    const APPENDED: usize = 128;
+    const TRIALS: usize = 5;
+    const BLOCK: usize = shrunk::DEFAULT_BLOCK_POINTS;
+
+    fn linux_write_counters() -> Option<(u64, u64)> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let io = fs::read_to_string("/proc/self/io").ok()?;
+        let field = |prefix| io.lines().find_map(|line| line.strip_prefix(prefix));
+        Some((
+            field("wchar:")?.trim().parse().ok()?,
+            field("write_bytes:")?.trim().parse().ok()?,
+        ))
+    }
+
+    println!(
+        "existing_points,appended_points,trial,old_snapshot_bytes,wal_bytes,new_snapshot_bytes,app_write_bytes,linux_write_bytes,\
+         checkpoint_us,recovery_us,reopen_us,historical_query_us,recent_query_us"
+    );
+    for existing in [16_384, 131_072, 524_288, 2_097_152] {
+        let dir = TempDir::new("checkpoint");
+        let baseline = dir.p("baseline.db");
+        let points = generate(Pattern::Cpu, existing + APPENDED, 0, 1);
+        let (old, appended) = points.split_at(existing);
+        let mut seed = Db::new();
+        for batch in old.chunks(65_536) {
+            seed.write_many("cpu", batch).unwrap();
+        }
+        seed.save(&baseline).unwrap();
+        drop(seed);
+
+        let middle = &old[existing / 2..][..BLOCK];
+        let historical = Query::new("cpu", middle[0].ts, middle[BLOCK - 1].ts);
+        let recent = Query::new("cpu", appended[0].ts, appended[APPENDED - 1].ts);
+
+        for trial in 1..=TRIALS {
+            let path = dir.p("run.db");
+            let wal = dir.p("run.db.wal");
+            let old_bytes = fs::copy(&baseline, &path).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .sync_all()
+                .unwrap();
+            let mut writer = Db::open_rw(&path).unwrap();
+            writer.append("cpu", appended).unwrap();
+            let wal_bytes = fs::metadata(&wal).unwrap().len();
+
+            let timer = Instant::now();
+            let recovered = Db::open(&path).unwrap();
+            let recovery_us = timer.elapsed().as_micros();
+            assert_eq!(fs::metadata(&wal).unwrap().len(), wal_bytes);
+            assert_eq!(recovered.point_count(), points.len() as u64);
+            assert_eq!(recovered.query(&recent).unwrap().points, appended);
+            drop(recovered);
+
+            let writes_before = linux_write_counters();
+            let timer = Instant::now();
+            writer.checkpoint().unwrap();
+            let checkpoint_us = timer.elapsed().as_micros();
+            let (app_write, linux_write) = match writes_before.zip(linux_write_counters()) {
+                Some(((app_before, linux_before), (app_after, linux_after))) => (
+                    (app_after - app_before).to_string(),
+                    (linux_after - linux_before).to_string(),
+                ),
+                None => (String::new(), String::new()),
+            };
+            drop(writer);
+            let new_bytes = fs::metadata(&path).unwrap().len();
+            assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+
+            let timer = Instant::now();
+            let reopened = Db::open(&path).unwrap();
+            let reopen_us = timer.elapsed().as_micros();
+            assert_eq!(reopened.point_count(), points.len() as u64);
+
+            let timer = Instant::now();
+            let rows = reopened.query(&historical).unwrap().points;
+            let historical_us = timer.elapsed().as_micros();
+            assert_eq!(rows, middle);
+
+            let timer = Instant::now();
+            let rows = reopened.query(&recent).unwrap().points;
+            let recent_us = timer.elapsed().as_micros();
+            assert_eq!(rows, appended);
+
+            println!(
+                "{existing},{APPENDED},{trial},{old_bytes},{wal_bytes},{new_bytes},{app_write},{linux_write},\
+                 {checkpoint_us},{recovery_us},{reopen_us},{historical_us},{recent_us}"
+            );
+            drop(reopened);
+            fs::remove_file(&path).unwrap();
+            fs::remove_file(&wal).unwrap();
+        }
+    }
+}

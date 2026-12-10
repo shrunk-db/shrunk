@@ -104,15 +104,57 @@ Additional checks are defined in the [CI workflows](../.github/workflows/).
 ## Checkpoint cost after a small append
 
 ```sh
-cargo test --release --locked --test lifecycle checkpoint_after_small_append -- --ignored --nocapture
+cargo test --release --locked --test shrunk checkpoint_after_small_append -- --ignored --nocapture --test-threads=1
 ```
 
-The benchmark adds 128 CPU readings to progressively larger, already-checkpointed
-snapshots. It times only the next checkpoint, including sync. Each row reports
-the existing and appended point counts, the full replacement snapshot's logical
-byte length, and elapsed microseconds. Physical disk traffic depends on the
-filesystem. On Unix, set `TMPDIR` to a directory on the disk being measured.
-Repeat runs on the same filesystem when comparing timings.
+The workload extends the earlier fixed-append benchmark to measure recovery and
+reads. For each size it builds one deterministic CPU series using 1,024-point
+blocks and 1 ms spacing. Five trials start from fresh copies of that snapshot.
+Each appends the same 128 readings for that size. The benchmark checks the
+recovered and reopened point counts, the appended values, a historical block,
+and that checkpoint drains the WAL. [Original workload in PR #33](https://github.com/shrunk-db/shrunk/pull/33)
+
+Each CSV row gives file lengths and microsecond timings for a single trial.
+Checkpoint includes snapshot creation, all syncs, replacement validation and
+WAL truncation. Recovery is read-only open with the appended batch in the WAL.
+Reopen is read-only open after the checkpoint with an empty WAL. Query timings
+come from that reopened handle and cover one aligned historical block of
+1,024 readings and the 128 recent readings. Copying the seed and appending are
+outside the timed intervals.
+
+The logical bytes written during the v3 checkpoint are the new snapshot
+length. When Linux exposes `/proc/self/io`, the benchmark also reports the
+process's checkpoint-only changes in `wchar` and `write_bytes`. The former
+counts bytes written through system calls and the latter counts bytes
+attributed to the process by Linux at the storage layer. The latter can
+exclude filesystem journal traffic and tells nothing about storage firmware
+writes. Both columns are empty if the counters are unavailable. Set `TMPDIR`
+to a private directory on the filesystem to measure. The benchmark uses a warm
+page cache and a single series with an aligned existing tail. Results depend
+on compression, filesystem, storage and machine load.
+
+Measured against storage code at `ef7582f` with rustc 1.99.1 in release mode,
+Linux x86-64 on an Intel Core i5-8265U pinned to CPU 2, and `TMPDIR` on ext4
+with 4 KiB blocks. Times are medians of five trials. Each row had a 2,084-byte
+WAL. Application writes matched the full replacement snapshot length in every
+trial.
+
+| Existing points | App writes (B) | Linux writes (B) | App writes / WAL | Checkpoint (ms) | WAL recovery (ms) | Clean reopen (ms) | Historical query (µs) | Recent query (µs) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 110,500 | 110,592 | 53.0× | 1,715.33 | 0.79 | 0.78 | 37 | 7 |
+| 131,072 | 877,843 | 880,640 | 421.2× | 1,924.34 | 5.19 | 6.67 | 53 | 9 |
+| 524,288 | 3,509,243 | 3,510,272 | 1,683.9× | 1,913.72 | 18.25 | 18.86 | 37 | 6 |
+| 2,097,152 | 14,033,330 | 14,036,992 | 6,733.8× | 2,725.62 | 71.91 | 72.00 | 38 | 6 |
+
+At 2,097,152 existing points, the replacement grew by 900 bytes and the
+checkpoint wrote 14,033,330 bytes. Checkpoint latency varied on the shared
+machine. Individual samples in the five-trial run ranged from 1.44 to 6.46
+seconds. An earlier run of the same workload had per-size medians of about
+0.33 to 0.59 seconds. Compare timings on the same filesystem under similar
+load.
+
+See the [incremental checkpoint design](research/incremental-checkpoints.md)
+for publication, recovery and compatibility trade-offs.
 
 ## Formal checks
 

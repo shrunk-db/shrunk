@@ -118,6 +118,8 @@ the label on the box.
   v3 file layout, and the write-ahead log.
 - [Testing and benchmarks](docs/Testing.md): test commands, coverage, and
   reproducible compression benchmarks.
+- [Incremental checkpoint design](docs/research/incremental-checkpoints.md)
+  covers write amplification, recovery, and format trade-offs.
 - [Decimal frame-of-reference experiment](docs/research/decimal-for.md) measures
   an ALP-inspired codec on synthetic and Beijing PM2.5 data.
 - [Compression notes](docs/COMPRESSION.md): measured codec results, research
