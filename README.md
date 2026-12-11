@@ -116,6 +116,7 @@ the label on the box.
   and recent-history XOR coding.
 - [CLI, library, and on-disk format](docs/Info.md): commands, the Rust API, the
   v3 file layout, and the write-ahead log.
+- [SELECT query language](docs/Select.md) covers projections, filters, ordering and aggregates.
 - [Testing and benchmarks](docs/Testing.md): test commands, coverage, and
   reproducible compression benchmarks.
 - [Incremental checkpoint design](docs/research/incremental-checkpoints.md)
