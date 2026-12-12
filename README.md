@@ -159,12 +159,11 @@ the label on the box.
 
 ## License
 
-shrunk is free software: you can redistribute it and/or modify it under the
-terms of the GNU General Public License as published by the Free Software
-Foundation, either version 3 of the License, or (at your option) any later
-version.
+shrunk is available under the [MIT License](LICENSE). You can use, modify, and
+redistribute it in open source or commercial products. Include the copyright
+and permission notices in all copies or substantial portions of the software.
 
-shrunk is distributed in the hope that it will be useful, but WITHOUT ANY
-WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
-PARTICULAR PURPOSE. See the [GNU General Public License](LICENSE) for more
-details.
+For earlier versions, check the license included with that revision. Third-party
+dependencies keep their own licenses. The
+[Beijing PM2.5 benchmark data](docs/Testing.md#real-sensor-benchmark) remains
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

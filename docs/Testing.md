@@ -276,7 +276,7 @@ done
 | `noise` | Seeded pseudo-random values from 0 to 100 | 1 second |
 
 The synthetic generators live in [examples/support/workloads.rs](../examples/support/workloads.rs)
-and [src/gen.rs](../src/gen.rs) under the project's GPL-3.0-or-later license.
+and [src/gen.rs](../src/gen.rs) under the [MIT License](../LICENSE).
 Their start timestamp is 1,700,000,000,000 ms. The irregular gaps and noise
 use fixed seeds. The oscillating workload uses the platform's sine function.
 

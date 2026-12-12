@@ -14,7 +14,7 @@ ARG SOURCE_URL=https://github.com/shrunk-db/shrunk
 LABEL org.opencontainers.image.title="shrunk" \
       org.opencontainers.image.description="Authenticated HTTP time series database with queryable compression" \
       org.opencontainers.image.source="${SOURCE_URL}" \
-      org.opencontainers.image.licenses="GPL-3.0-or-later" \
+      org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.revision="${VCS_REF}"
 COPY --from=build /build/service/target/release/shrunk-server /usr/local/bin/shrunk-server
 COPY --from=build --chown=10001:10001 /data /data

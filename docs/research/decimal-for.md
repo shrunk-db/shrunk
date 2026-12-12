@@ -7,7 +7,8 @@ Rust implementation samples one power of ten, uses division to reconstruct
 the value, and falls back to verbatim values if the decimal frame would be no
 smaller. The paper also describes exponent/factor pairs, vectorized packing, and
 a separate mode for full-precision doubles. This original Rust implementation
-is licensed under GPL-3.0-or-later. [ALP paper](https://ir.cwi.nl/pub/33334/33334.pdf)
+uses the [MIT License](../../LICENSE).
+[ALP paper](https://ir.cwi.nl/pub/33334/33334.pdf)
 
 For each block, at most 32 evenly spaced points rank the 13 powers from 10⁰
 through 10¹² by estimated sample frame size. The encoder rounds the scaled
