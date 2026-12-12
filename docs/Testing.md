@@ -1,5 +1,46 @@
 # Testing and benchmarks
 
+## Bounded fuzz targets
+
+The standalone `fuzz/` crate uses production entry points and has its own
+lockfile. Stable CI replays deterministic edge cases with
+`cargo test --manifest-path fuzz/Cargo.toml --lib --locked`. To run the
+coverage-guided targets locally, install a Rust nightly, cargo-fuzz and a C++
+compiler supported by libFuzzer. Run these commands from the repository root:
+
+```sh
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+python3 fuzz/seed.py
+for target in codec_decode codec_roundtrip snapshot wal_recovery; do
+  cargo +nightly fuzz run --features engine "$target" -- \
+    -runs=100 -max_len=4096 -timeout=10 -rss_limit_mb=1024 || exit 1
+done
+```
+
+For a longer campaign, replace `-runs=100` with `-max_total_time=1800`
+(30 minutes per target). The timeout is per input. Use a local temporary
+filesystem with adequate space for the corpus and test WALs.
+
+| Target | Input and invariant |
+| --- | --- |
+| `codec_decode` | Codec selector, one-byte point count, then payload. Every successful decode must return the requested number of points. |
+| `codec_roundtrip` | Up to 32 timestamp/value-bit pairs. Sort and deduplicate by timestamp, then verify exact bits for every applicable codec. |
+| `snapshot` | Up to 4 KiB passed to the production reader. Seed with the repository's GPL-3.0-or-later v1 and v2 fixtures. The smoke suite also writes and opens a v3 file. Validation uses the existing per-block decode limit and never collects every decoded series into a single result. |
+| `wal_recovery` | Two little-endian cut-position bytes, a batch-size selector, and up to 32 points. Generate a real WAL, truncate at the selected byte, and compare read-only replay and writer repair to independently recorded batch ends. Reopening after repair must yield exactly the same points. |
+
+Inputs never supply file paths. Each storage case uses a fresh temporary
+directory, removed at the end of the case. The WAL target models interrupted
+appends with durable prefixes. It does not model power-loss ordering inside
+the filesystem.
+
+libFuzzer reports the failing target and saves the input under
+`fuzz/artifacts/<target>/`. Replay it using
+`cargo +nightly fuzz run --features engine <target> <artifact>`.
+Reduce failures with `cargo +nightly fuzz tmin --features engine <target> <artifact>`
+and add a small deterministic test asserting the expected codec or recovery
+behavior. Follow SECURITY.md for security-sensitive reports.
+
 ## Test suite
 
 ```sh
