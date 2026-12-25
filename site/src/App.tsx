@@ -261,18 +261,25 @@ export default function App() {
 
         <Section id="headers" title="What goes into a 58-byte header" desc="After 1,024 readings, shrunk seals the block and writes a fixed 58-byte header beside the compressed payload. Because sealed blocks never change, shrunk reads these fields directly instead of unpacking the payload.">
           <div className="panel rounded-2xl p-5 sm:p-6">
-            <div className="mb-3 flex justify-between font-mono text-xs text-[#8E9BA9]"><span>Proportional byte layout (click a segment to inspect)</span><span className="text-[#3EE6B5]">58 B total · 0.45 bits/reading</span></div>
+            <div className="mb-3 flex flex-wrap justify-between gap-2 font-mono text-xs text-[#8E9BA9]"><span>Proportional byte layout (click a segment to inspect)</span><span className="text-[#3EE6B5]">58 B total · 0.45 bits/reading</span></div>
             <div className="flex h-10 w-full gap-1 overflow-hidden rounded-lg">
               {HEADERS.map(([key, , bytes, tone], i) => (
-                <button key={key} type="button" onClick={() => setFieldIdx(i)} style={{ width: `${(bytes / 58) * 100}%`, backgroundColor: tone }} title={`${key} (${bytes} B)`}
+                <button key={key} type="button" aria-label={`${bytes}B ${key}`} aria-pressed={fieldIdx === i} onClick={() => setFieldIdx(i)} style={{ width: `${(bytes / 58) * 100}%`, backgroundColor: tone }} title={`${key} (${bytes} B)`}
                   className={`flex cursor-pointer items-center justify-center font-mono text-[11px] font-medium text-[#041410] transition-opacity ${fieldIdx !== i ? "opacity-45 hover:opacity-80" : "opacity-100"}`}>{bytes >= 4 ? `${bytes}B` : ""}</button>
               ))}
             </div>
             <div className="mt-6 divide-y divide-white/[0.07]" role="table" aria-label="Block header fields">
               <div className="grid grid-cols-12 gap-3 pb-2.5 font-mono text-xs text-[#7F8E9F]" role="row"><span className="col-span-4 sm:col-span-3" role="columnheader">Field</span><span className="col-span-6 sm:col-span-7" role="columnheader">What it stores</span><span className="col-span-2 text-right" role="columnheader">Size</span></div>
               {HEADERS.map(([key, desc, bytes, tone], i) => (
-                <div key={key} role="row" tabIndex={0} aria-selected={fieldIdx === i} onMouseEnter={() => setFieldIdx(i)} onClick={() => setFieldIdx(i)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setFieldIdx(i); } }} className={`grid cursor-pointer grid-cols-12 items-baseline gap-3 rounded-lg px-2 py-3 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3EE6B5] ${fieldIdx === i ? "bg-white/[0.04]" : "hover:bg-white/[0.02]"}`}>
-                  <span className="col-span-4 flex items-center gap-2 font-mono text-[13px] text-[#F4F7FA] sm:col-span-3" role="cell"><span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: tone }} />{key}</span>
+                <div key={key} role="row" onMouseEnter={() => setFieldIdx(i)}
+                  className={`relative grid grid-cols-12 items-baseline gap-3 rounded-lg px-2 py-3 transition-colors has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[#3EE6B5] ${fieldIdx === i ? "bg-white/[0.04]" : "hover:bg-white/[0.02]"}`}>
+                  <span className="col-span-4 sm:col-span-3" role="cell">
+                    <button type="button" aria-pressed={fieldIdx === i} onClick={() => setFieldIdx(i)}
+                      className="flex w-full cursor-pointer items-center gap-2 text-left font-mono text-[13px] text-[#F4F7FA] after:absolute after:inset-0 focus-visible:outline-none">
+                      <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: tone }} />
+                      <span className="wrap-anywhere">{key}</span>
+                    </button>
+                  </span>
                   <span className="col-span-6 text-[14.5px] text-[#9BA7B4] sm:col-span-7" role="cell">{desc}</span>
                   <span className="col-span-2 text-right font-mono text-xs text-[#D2DCE6] tabular-nums" role="cell">{bytes} B</span>
                 </div>
@@ -282,11 +289,11 @@ export default function App() {
         </Section>
 
         <Section id="codecs" title="Choosing the smallest of seven codecs" desc="shrunk evaluates every codec that fits a block and stores the smallest output. Steady counters and flat setpoints shrink far more than noisy floating-point metrics.">
-          <div className="panel overflow-hidden rounded-2xl"><div className="overflow-x-auto"><table className="w-full border-collapse text-left">
-            <thead><tr className="border-b border-white/[0.08] bg-white/[0.02] font-mono text-xs text-[#7F8E9F]"><th className="px-5 py-3.5 font-medium">Series</th><th className="px-4 py-3.5 font-medium">Codec picked</th><th className="hidden px-4 py-3.5 text-right font-medium md:table-cell">Points</th><th className="px-4 py-3.5 text-right font-medium">Stored</th><th className="px-5 py-3.5 text-right font-medium">Ratio</th></tr></thead>
+          <div className="panel overflow-hidden rounded-2xl"><div role="region" aria-label="Codec comparison" tabIndex={0} className="overflow-x-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#3EE6B5]"><table className="w-full border-collapse text-left">
+            <thead><tr className="border-b border-white/[0.08] bg-white/[0.02] font-mono text-xs text-[#7F8E9F]"><th className="px-2 sm:px-5 py-3.5 font-medium">Series</th><th className="px-2 sm:px-4 py-3.5 font-medium">Codec picked</th><th className="hidden px-4 py-3.5 text-right font-medium md:table-cell">Points</th><th className="px-2 sm:px-4 py-3.5 text-right font-medium">Stored</th><th className="px-2 sm:px-5 py-3.5 text-right font-medium">Ratio</th></tr></thead>
             <tbody className="divide-y divide-white/[0.07]">
-              {CODECS.map(([s, c, pts, stored, ratio]) => <tr key={s} className="hover:bg-white/[0.02]"><td className="px-5 py-4 font-mono text-sm text-[#F4F7FA]">{s}</td><td className="px-4 py-4 font-mono text-xs text-[#9BA7B4]">{c}</td><td className="hidden px-4 py-4 text-right font-mono text-xs text-[#9BA7B4] tabular-nums md:table-cell">{pts}</td><td className="px-4 py-4 text-right font-mono text-sm text-[#D6E0EA] tabular-nums">{stored}</td><td className="px-5 py-4 text-right font-mono text-sm font-medium text-[#3EE6B5] tabular-nums">{ratio}</td></tr>)}
-              <tr className="bg-[#3EE6B5]/[0.05]"><td className="px-5 py-4 text-sm font-semibold text-white">Total (9.2 MiB raw)</td><td className="px-4 py-4 text-xs text-[#9BA7B4]">Best codec per block</td><td className="hidden px-4 py-4 text-right font-mono text-xs text-[#D6E0EA] tabular-nums md:table-cell">600,000</td><td className="px-4 py-4 text-right font-mono text-sm font-semibold text-white tabular-nums">1.4 MiB</td><td className="px-5 py-4 text-right font-mono text-sm font-semibold text-[#3EE6B5] tabular-nums">6.5x</td></tr>
+              {CODECS.map(([s, c, pts, stored, ratio]) => <tr key={s} className="hover:bg-white/[0.02]"><td className="px-2 sm:px-5 py-4 font-mono text-xs sm:text-sm text-[#F4F7FA]">{s}</td><td className="min-w-28 px-2 sm:px-4 py-4 font-mono text-xs text-[#9BA7B4]">{c}</td><td className="hidden px-4 py-4 text-right font-mono text-xs text-[#9BA7B4] tabular-nums md:table-cell">{pts}</td><td className="px-2 sm:px-4 py-4 text-right font-mono text-sm text-[#D6E0EA] tabular-nums">{stored}</td><td className="px-2 sm:px-5 py-4 text-right font-mono text-sm font-medium text-[#3EE6B5] tabular-nums">{ratio}</td></tr>)}
+              <tr className="bg-[#3EE6B5]/[0.05]"><td className="px-2 sm:px-5 py-4 text-sm font-semibold text-white">Total (9.2 MiB raw)</td><td className="px-2 sm:px-4 py-4 text-xs text-[#9BA7B4]">Best codec per block</td><td className="hidden px-4 py-4 text-right font-mono text-xs text-[#D6E0EA] tabular-nums md:table-cell">600,000</td><td className="px-2 sm:px-4 py-4 text-right font-mono text-sm font-semibold text-white tabular-nums">1.4 MiB</td><td className="px-2 sm:px-5 py-4 text-right font-mono text-sm font-semibold text-[#3EE6B5] tabular-nums">6.5x</td></tr>
             </tbody>
           </table></div></div>
           <p className="mt-4 text-[13.5px] text-[#7F8E9F]">Measured on generated data with a release build of <code className="font-mono text-[#D2DCE6]">shrunk demo</code>.</p>
@@ -296,7 +303,7 @@ export default function App() {
           extra={<div className="mt-7 flex flex-wrap gap-x-6 gap-y-2.5 text-sm">{DOC_LINKS.map(([l, h]) => <a key={l} href={h} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-[#D6E0EA] underline decoration-white/25 underline-offset-4 hover:text-[#3EE6B5] hover:decoration-[#3EE6B5]">{l} <ArrowUpRight className="size-3.5" aria-hidden /></a>)}</div>}>
           <div className="space-y-3.5">
             <GooeyNav label="Quick start examples" size="sm" items={CODE_TABS.map((t) => t.label)} value={codeIdx} onChange={setCodeIdx} />
-            <CodeBlock code={codeTab.code} language={codeTab.lang} filename={codeTab.file} highlightLines={codeTab.hl} />
+            <CodeBlock key={codeTab.file} code={codeTab.code} language={codeTab.lang} filename={codeTab.file} highlightLines={codeTab.hl} />
           </div>
         </Section>
 

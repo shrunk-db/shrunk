@@ -166,26 +166,35 @@ const THEME: PrismTheme = {
 };
 
 export function CodeBlock({ code, language, filename, highlightLines = [] }: { code: string; language: string; filename: string; highlightLines?: number[] }) {
-  const [copied, setCopied] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const copied = feedback === "Copied";
+  const attempt = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const hl = new Set(highlightLines);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  useEffect(() => () => {
+    attempt.current++;
+    clearTimeout(timer.current);
+  }, []);
   const copy = async () => {
-    if (!navigator.clipboard?.writeText) return;
+    const id = ++attempt.current;
+    clearTimeout(timer.current);
+    setFeedback("");
+    let message = "Copied";
     try {
       await navigator.clipboard.writeText(code);
-      setCopied(true);
-      clearTimeout(timer.current);
-      timer.current = setTimeout(() => setCopied(false), 1800);
     } catch {
-      setCopied(false);
+      message = "Copy failed";
     }
+    if (id !== attempt.current) return;
+    setFeedback(message);
+    timer.current = setTimeout(() => setFeedback(""), 2400);
   };
   return (
     <div className="overflow-hidden rounded-2xl border border-white/[0.09] bg-[#0B1016] text-left">
       <div className="flex h-10 items-center justify-between border-b border-white/[0.08] bg-white/[0.025] px-3.5">
         <span className="font-mono text-xs text-white/60">{filename}</span>
-        <button type="button" aria-label={copied ? "Copied" : "Copy code"}
+        <span role="status" className="ml-auto mr-2 text-xs text-white/80">{feedback}</span>
+        <button type="button" aria-label="Copy code"
           onClick={() => void copy()}
           className={`grid size-7 cursor-pointer place-items-center rounded-lg transition-colors ${copied ? "bg-[#3EE6B5]/15 text-[#3EE6B5]" : "text-white/45 hover:bg-white/[0.08] hover:text-white"}`}>
           {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
@@ -197,7 +206,7 @@ export function CodeBlock({ code, language, filename, highlightLines = [] }: { c
             <pre className="w-max min-w-full font-mono text-[13px] leading-6">
               {tokens.map((line, i) => (
                 <div key={i} {...getLineProps({ line })} className={`flex px-3.5 ${hl.has(i + 1) ? "bg-[#3EE6B5]/[0.09]" : ""}`}>
-                  <span aria-hidden className="mr-4 w-4 shrink-0 select-none text-right text-white/30">{i + 1}</span>
+                  <span aria-hidden className="mr-4 w-4 shrink-0 select-none text-right text-white/55">{i + 1}</span>
                   <span className="pr-3.5">{line.map((t, k) => <span key={k} {...getTokenProps({ token: t })} />)}</span>
                 </div>
               ))}
