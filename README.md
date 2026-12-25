@@ -12,11 +12,16 @@ published (Linux amd64):
 
 ```sh
 export SHRUNK_TOKEN="$(openssl rand -hex 32)"
-docker pull ghcr.io/shrunk-db/shrunk:latest
+docker pull ghcr.io/shrunk-db/shrunk@sha256:373c87809255ec8b23b9c71660fab7624d06ad039062be0f042f44ca40755314
 docker run -d --name shrunk -p 127.0.0.1:8080:8080 \
-  -e SHRUNK_TOKEN -v shrunk-data:/data ghcr.io/shrunk-db/shrunk:latest
+  -e SHRUNK_TOKEN -v shrunk-data:/data \
+  ghcr.io/shrunk-db/shrunk@sha256:373c87809255ec8b23b9c71660fab7624d06ad039062be0f042f44ca40755314
 curl -s http://127.0.0.1:8080/v1/series -H "Authorization: Bearer $SHRUNK_TOKEN"
 ```
+
+The pinned digest is the reviewed release deployment; it is updated deliberately
+when a new image is accepted. See [docs/Container.md](docs/Container.md) for
+verifying the image and upgrading the digest.
 
 See the [container and HTTP quick start](docs/Container.md) for writes, queries,
 deletes, downsampling, rollups, optional retention, Compose, persistence,
@@ -118,10 +123,14 @@ the label on the box.
   v3 file layout, and the write-ahead log.
 - [Testing and benchmarks](docs/Testing.md): test commands, coverage, and
   reproducible compression benchmarks.
+- [Incremental checkpoint design](docs/research/incremental-checkpoints.md)
+  covers write amplification, recovery, and format trade-offs.
 - [Decimal frame-of-reference experiment](docs/research/decimal-for.md) measures
   an ALP-inspired codec on synthetic and Beijing PM2.5 data.
 - [Compression notes](docs/COMPRESSION.md): measured codec results, research
   verdicts, and trade-offs.
+- [Predictor sampling experiment](docs/research/predictor-sampling.md) measures
+  admission policies against exhaustive selection.
 - [Pre-hardening baseline](docs/BASELINE.md): the numbers this work started
   from.
 - [Decimal erasure experiment](docs/research/erasure-xor.md) measures

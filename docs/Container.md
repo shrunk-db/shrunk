@@ -16,14 +16,14 @@ tracks the last successful `main` publication.
 
 ```sh
 export SHRUNK_TOKEN="$(openssl rand -hex 32)"
-docker pull ghcr.io/shrunk-db/shrunk:latest
+docker pull ghcr.io/shrunk-db/shrunk@sha256:373c87809255ec8b23b9c71660fab7624d06ad039062be0f042f44ca40755314
 docker run -d --name shrunk \
   -p 127.0.0.1:8080:8080 \
   -e SHRUNK_TOKEN \
   -v shrunk-data:/data \
   --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --memory=512m --cpus=2 --pids-limit=64 \
-  ghcr.io/shrunk-db/shrunk:latest
+  ghcr.io/shrunk-db/shrunk@sha256:373c87809255ec8b23b9c71660fab7624d06ad039062be0f042f44ca40755314
 curl --fail http://127.0.0.1:8080/healthz
 ```
 
@@ -43,16 +43,112 @@ docker compose down
 ```
 
 `docker compose down` keeps the named volume. `docker compose down -v` deletes it.
-Compose defaults to the published image `ghcr.io/shrunk-db/shrunk:latest`.
-Set `SHRUNK_IMAGE` to pin a digest, such as
-`ghcr.io/shrunk-db/shrunk@sha256:<digest>`, or use another publisher's image, such
-as `ghcr.io/your-org/shrunk:latest`. Replace placeholders with the desired image
-before running Compose:
+Compose defaults to a pinned release digest
+(`ghcr.io/shrunk-db/shrunk@sha256:373c87809255ec8b23b9c71660fab7624d06ad039062be0f042f44ca40755314`),
+so the same deployment instructions keep producing the same image until
+maintainers accept a new one. Set `SHRUNK_IMAGE` to override the default, or use
+another publisher's image, such as `ghcr.io/your-org/shrunk:latest`.
+
+### Immutable deployment image
+
+Maintainers update the digest in `compose.yaml`, `README.md`, and this guide
+together when accepting a release. For an existing deployment, keep the original
+Compose project, files, and environment or the original `docker run` command.
+Preserve the exact `/data` mount and token value or mounted token file. Check
+that the replacement uses the same effective `SHRUNK_RETENTION_MS` and
+`SHRUNK_RETENTION_INTERVAL_MS` settings, including unset values. If enabled,
+retention runs before the service accepts traffic.
+
+**Prepare rollback.** Before replacing the service, set `running_container`
+with `running_container=$(docker compose ps -q shrunk)` in the original Compose
+project, or with `running_container=shrunk` for the standalone container named
+`shrunk`. Tag the image ID from that container and verify the local tag:
 
 ```sh
-export SHRUNK_IMAGE=ghcr.io/your-org/shrunk:latest
-docker compose up -d
+previous_image_id=$(docker container inspect --format '{{.Image}}' \
+  "${running_container:?Set running_container}") &&
+  rollback_image="shrunk-rollback:${previous_image_id#sha256:}" &&
+  docker image tag "$previous_image_id" "$rollback_image" &&
+  [ "$(docker image inspect --format '{{.Id}}' "$rollback_image")" = "$previous_image_id" ] &&
+  printf 'Rollback image %s (%s)\n' "$rollback_image" "$previous_image_id"
 ```
+
+Record the printed tag and ID before continuing. Keep the image on this host,
+or save a copy with `docker image save -o shrunk-rollback.tar "$rollback_image"`.
+
+Set `candidate_commit` to the full source commit and `candidate_digest` to
+the published digest including `sha256:`. Check the intended commit tag:
+
+```sh
+candidate_image="ghcr.io/shrunk-db/shrunk@${candidate_digest:?Set candidate_digest}"
+docker buildx imagetools inspect "ghcr.io/shrunk-db/shrunk:sha-${candidate_commit:?Set candidate_commit}"
+```
+
+Stop unless the top-level `Digest:` matches `$candidate_digest`. On the deployment
+host, pull that exact image and confirm `RepoDigests` includes `$candidate_image`:
+
+```sh
+docker pull "$candidate_image" &&
+  docker image inspect --format '{{json .RepoDigests}}' "$candidate_image"
+```
+
+**Compose.** Use the same project, files, and environment as the running
+service. The checked-in file requires the existing `SHRUNK_TOKEN`. If you
+customized it for `SHRUNK_TOKEN_FILE`, retain that variable and secret mount.
+Set `SHRUNK_IMAGE` to the full value of `$candidate_image` in your deployment
+configuration. Update any shell or `.env` overrides, or unset them everywhere
+if the Compose default already matches.
+Use `jq` to check the image resolved for `shrunk` before recreating the service:
+
+```sh
+resolved_image=$(docker compose config --format json shrunk |
+  jq -er '.services.shrunk.image') &&
+  [ "$resolved_image" = "${candidate_image:?Verify the candidate first}" ] &&
+  docker compose up -d shrunk &&
+  docker compose ps shrunk
+```
+
+If the images differ, check the override and rerun the block. Compose recreates
+the service in place.
+
+**Standalone Docker.** Prepare the original `docker run` command with only
+the image changed to `"$candidate_image"`. Keep the exact named volume or
+bind mount at `/data`, ports, resource limits, security options, and other
+settings. Reuse the original `SHRUNK_TOKEN` or, for file-based authentication,
+keep both `SHRUNK_TOKEN_FILE` and its readable secret mount. Never set both
+token variables.
+
+Once the replacement command is ready, stop the existing container with
+`docker stop --time 60 shrunk` (allow longer for large checkpoints). After a
+clean shutdown, run `docker rm shrunk` and start the prepared replacement.
+
+**Roll back.** If needed, load the archive with
+`docker image load -i shrunk-rollback.tar`. Check that
+`docker image inspect --format '{{.Id}}' "$rollback_image"` returns the recorded
+ID. Stop the current writer before reusing its data mount:
+
+- With Compose, set `SHRUNK_IMAGE` to `$rollback_image` in the deployment
+  configuration. In the original project, verify the resolved rollback image
+  before stopping the service:
+
+  ```sh
+  export SHRUNK_IMAGE="${rollback_image:?Set rollback_image}"
+  resolved_image=$(docker compose config --format json shrunk |
+    jq -er '.services.shrunk.image') &&
+    [ "$resolved_image" = "$rollback_image" ] &&
+    docker compose stop shrunk &&
+    docker compose up -d --pull never shrunk
+  ```
+
+- With standalone Docker, use the same graceful stop and removal procedure
+  if the replacement exists. Run the original `docker run` command with
+  `--pull=never` and `$rollback_image`.
+
+Use the original mount, credentials, and retention settings. Any writes or
+retention deletions committed to that mount persist through the image rollback.
+After either an upgrade or a rollback, confirm
+`curl --fail http://127.0.0.1:8080/healthz` and check the expected data with an
+authenticated query before restoring traffic.
 
 Configure the token in your deployment's secret store so it survives a new shell.
 For a file-mounted secret, set `SHRUNK_TOKEN_FILE=/run/secrets/shrunk_token` instead

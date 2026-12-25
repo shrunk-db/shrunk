@@ -110,15 +110,23 @@ fn summarize(pts: &[Point]) -> (i64, i64, f64, f64, bool, Option<f64>) {
 
 impl Block {
     pub fn build(pts: &[Point]) -> Block {
+        Self::build_with_gate::<true>(pts, predictor_is_promising)
+    }
+
+    pub(crate) fn build_with_gate<const OTHER_GATES: bool>(
+        pts: &[Point],
+        predictor_gate: impl FnOnce(&[Point]) -> bool,
+    ) -> Block {
         assert!(!pts.is_empty(), "cannot build an empty block");
         let (t_min, t_max, v_min, v_max, has_nan, sum) = summarize(pts);
         let (mut best_c, mut best_sz, mut best) = (Codec::Raw, pts.len() * 16, None);
-        let use_d = dolphin_skip_rate(pts) >= DOLPHIN_MIN_SKIP_RATE;
-        let use_p = predictor_is_promising(pts);
+        let use_d = !OTHER_GATES || dolphin_skip_rate(pts) >= DOLPHIN_MIN_SKIP_RATE;
+        let use_p = predictor_gate(pts);
         for c in Codec::CANDIDATES {
             let skip = (c == Codec::Dolphin && !use_d)
                 || (c == Codec::Predictor && !use_p)
-                || (c == Codec::Rle
+                || (OTHER_GATES
+                    && c == Codec::Rle
                     && best_sz <= 1 + 11 * pts.len()
                     && pts
                         .windows(2)

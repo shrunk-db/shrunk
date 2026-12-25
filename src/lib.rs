@@ -13,6 +13,7 @@ pub mod codec;
 mod crc;
 pub mod db;
 pub mod gen;
+mod select;
 mod wal;
 
 pub use block::{Block, BLOCK_HEADER_BYTES, BLOCK_RECORD_OVERHEAD, DOLPHIN_MIN_SKIP_RATE};
@@ -21,6 +22,7 @@ pub use db::{
     Agg, AggResult, CodecStat, Db, DeleteResult, Error, Predicate, Query, QueryResult, QueryStats,
     Result, SeriesSummary, DEFAULT_BLOCK_POINTS, FORMAT_MAGIC, FORMAT_VERSION,
 };
+pub use select::{SelectParam, SelectResult, SelectRows, SelectStatement, SelectValue};
 
 /// One sample: a millisecond timestamp and an `f64` value.
 #[derive(Clone, Copy, Debug)]

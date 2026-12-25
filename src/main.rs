@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use shrunk::gen::{generate, Pattern};
-use shrunk::{Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats, DEFAULT_BLOCK_POINTS};
+use shrunk::{
+    Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats, SelectParam, SelectRows,
+    SelectStatement, DEFAULT_BLOCK_POINTS,
+};
 
 const MAX_GEN: usize = 16_000_000;
 const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
@@ -28,6 +31,8 @@ usage:
   shrunk seed <db> --series NAME [--pattern NAME] [--points N] [--interval MS] [--start MS] [--block-size N]
   shrunk ingest <db> --series NAME --file PATH
   shrunk query <db> --series NAME [--from MS] [--to MS] [--agg A] [--gt|--ge|--lt|--le|--eq|--ne X] [--every MS] [--limit N] [--csv] [--explain]
+  shrunk select <db> 'SELECT * FROM series [WHERE ...] [ORDER BY timestamp DESC] [LIMIT N]' [--params N[,N...]] [--csv] [--explain]
+  shrunk select <db> 'SELECT AVG(value) FROM series [WHERE ...] GROUP BY time_bucket(MS) [LIMIT N]' [--params N[,N...]] [--csv] [--explain]
   shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
   shrunk retain <db> --since MS | --now MS --window MS
   shrunk rollup <db> --series NAME --target NAME --every MS --agg A [--from MS] [--to MS]
@@ -155,6 +160,7 @@ fn run() -> Result<(), String> {
         "retain" => cmd_retain(a),
         "rollup" => cmd_rollup(a),
         "query" => cmd_query(a),
+        "select" => cmd_select(a),
         "stats" => {
             a.check(1, &[], &[])?;
             let path = a.db()?;
@@ -326,6 +332,104 @@ fn print_points(res: &shrunk::QueryResult, csv: bool, explain: bool) -> Result<(
         print_stats(&res.stats)?;
     }
     Ok(())
+}
+
+fn cmd_select(a: Args) -> Result<(), String> {
+    let path = a.db()?;
+    let sql =
+        a.0.get(1)
+            .filter(|sql| !sql.starts_with("--"))
+            .ok_or("missing SELECT statement")?;
+    a.check(2, &["--params"], &["--csv", "--explain"])?;
+    let params = select_params(a.opt("--params"))?;
+    let statement = es(SelectStatement::parse(sql, &params))?;
+    let db = es(Db::open(&path))?;
+    let result = es(statement.execute(&db))?;
+    let csv = a.has("--csv");
+    let sep = if csv { ',' } else { ' ' };
+    if csv {
+        let header = match &result.rows {
+            SelectRows::Timestamp(_) => emit("timestamp"),
+            SelectRows::Value(_) => emit("value"),
+            SelectRows::TimestampValue(_) => emit("timestamp,value"),
+            SelectRows::ValueTimestamp(_) => emit("value,timestamp"),
+            SelectRows::Aggregate { function, .. } => emit(select_aggregate_name(*function)),
+            SelectRows::Buckets { function, .. } => emit(format_args!(
+                "timestamp,{}",
+                select_aggregate_name(*function)
+            )),
+        };
+        if !header? {
+            return Ok(());
+        }
+    }
+    let printed = match result.rows {
+        SelectRows::Timestamp(rows) => emit_rows(rows, emit)?,
+        SelectRows::Value(rows) => emit_rows(rows, emit)?,
+        SelectRows::TimestampValue(rows) => {
+            emit_rows(rows, |p| emit(format_args!("{}{sep}{}", p.ts, p.value)))?
+        }
+        SelectRows::ValueTimestamp(rows) => {
+            emit_rows(rows, |(v, ts)| emit(format_args!("{v}{sep}{ts}")))?
+        }
+        SelectRows::Aggregate { value, .. } => emit_rows(value, emit)?,
+        SelectRows::Buckets { rows, .. } => {
+            emit_rows(rows, |(ts, v)| emit(format_args!("{ts}{sep}{v}")))?
+        }
+    };
+    if printed && a.has("--explain") {
+        print_stats(&result.stats)?;
+    }
+    Ok(())
+}
+
+fn select_params(list: Option<&str>) -> Result<Vec<SelectParam>, String> {
+    let Some(list) = list else {
+        return Ok(Vec::new());
+    };
+    list.split(',')
+        .enumerate()
+        .map(|(index, token)| {
+            if index == SelectStatement::MAX_PARAMS {
+                return Err(format!(
+                    "--params accepts at most {} values",
+                    SelectStatement::MAX_PARAMS
+                ));
+            }
+            let value = if token.contains(['.', 'e', 'E']) {
+                token
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(SelectParam::Real)
+            } else {
+                token.parse::<i64>().ok().map(SelectParam::Integer)
+            };
+            value.ok_or_else(|| format!("invalid numeric --params value {}", index + 1))
+        })
+        .collect()
+}
+
+fn select_aggregate_name(function: Agg) -> &'static str {
+    match function {
+        Agg::Count => "count(*)",
+        Agg::Sum => "sum(value)",
+        Agg::Min => "min(value)",
+        Agg::Max => "max(value)",
+        Agg::Avg => "avg(value)",
+    }
+}
+
+fn emit_rows<T>(
+    rows: impl IntoIterator<Item = T>,
+    mut write: impl FnMut(T) -> Result<bool, String>,
+) -> Result<bool, String> {
+    for row in rows {
+        if !write(row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn cmd_delete(a: Args) -> Result<(), String> {
