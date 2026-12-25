@@ -307,7 +307,7 @@ export default function App() {
 
       <footer className="border-t border-white/[0.08] bg-[#05070A] py-10 pb-24 text-sm text-[#7F8E9F]">
         <div className="wrap flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5"><img src="/logo.svg" alt="" width={20} height={20} /><span>shrunk is released under GPL-3.0.</span></div>
+          <div className="flex items-center gap-2.5"><img src="/logo.svg" alt="" width={20} height={20} /><span>shrunk is released under the MIT License.</span></div>
           <nav aria-label="Footer" className="flex items-center gap-6">{[["GitHub", "https://github.com/shrunk-db/shrunk"], ["Docs", "https://github.com/shrunk-db/shrunk/tree/main/docs"], ["License", "https://github.com/shrunk-db/shrunk/blob/main/LICENSE"]].map(([l, h]) => <a key={l} href={h} target="_blank" rel="noopener noreferrer" className="text-[#A5B4C3] hover:text-white">{l}</a>)}</nav>
         </div>
       </footer>

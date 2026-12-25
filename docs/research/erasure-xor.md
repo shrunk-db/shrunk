@@ -6,8 +6,8 @@ XOR coding and reconstructing from decimal precision. This implementation
 samples one number of decimal places per block, flags each erased value, and
 uses nearest-decimal reconstruction and a Gorilla-style XOR grammar. The
 paper uses a per-value significand count, its own restoration rules, and
-specialized XOR coding. This original Rust implementation is licensed under
-GPL-3.0-or-later. [Elf paper](https://www.vldb.org/pvldb/vol16/p1763-li.pdf)
+specialized XOR coding. This original Rust implementation uses the
+[MIT License](../../LICENSE). [Elf paper](https://www.vldb.org/pvldb/vol16/p1763-li.pdf)
 
 For a normal finite binary64 value with exponent `e`, clearing `k` low
 mantissa bits changes the magnitude by less than `2^(e−52+k)`. The prototype

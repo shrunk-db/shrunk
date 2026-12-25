@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 publish = false
-license = "GPL-3.0-or-later"
+license = "MIT"
 description = "Authenticated HTTP service for the shrunk time series database"
 
 [dependencies]
