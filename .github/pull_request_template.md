@@ -7,6 +7,7 @@
 - [ ] Added or updated functionality
 - [ ] Added or updated tests
 - [ ] Updated documentation (if needed)
+- [ ] Signed off all commits (`git commit -s`) under the [DCO](https://developercertificate.org/)
 
 ## Testing
 
