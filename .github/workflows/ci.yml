@@ -37,6 +37,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: test DCO trailer detection
+        run: sh scripts/test-dco.sh
       - name: check commit sign-offs
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

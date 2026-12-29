@@ -163,11 +163,12 @@ Use `-s` / `--signoff` when committing:
 git commit -s -m "feat: short description"
 ```
 
-If you forgot to sign off earlier commits on your branch, add sign-offs to all
-of them before pushing:
+For an unsigned tip, use `git commit --amend --no-edit -s`. For earlier
+commits, only sign off the whole branch if you can certify every change.
+The following commands rewrite history, so coordinate with collaborators first:
 
 ```sh
-git rebase --signoff upstream/main
+git rebase --force-rebase --signoff upstream/main
 git push --force-with-lease
 ```
 

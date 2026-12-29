@@ -19,7 +19,8 @@ fi
 
 missing=0
 for sha in $commits; do
-  if ! git log -1 --format=%B "$sha" | grep -Eq '^Signed-off-by: .+ <[^<>[:space:]]+@[^<>[:space:]]+>[[:space:]]*$'; then
+  if ! git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$sha" |
+    grep -Eq '^[^<>[:space:]][^<>]* <[^<>[:space:]]+@[^<>[:space:]]+>[[:space:]]*$'; then
     subject=$(git log -1 --format=%s "$sha")
     echo "missing DCO sign-off: ${sha} (${subject})" >&2
     missing=1
@@ -29,12 +30,12 @@ done
 if [ "$missing" -ne 0 ]; then
   cat >&2 <<'EOF'
 
-Every commit must include a Developer Certificate of Origin sign-off:
+Every non-merge commit must include a Developer Certificate of Origin sign-off:
   Signed-off-by: Your Name <you@example.com>
 
 See https://developercertificate.org/ and CONTRIBUTING.md for details.
 To sign off your branch commits and update your pull request:
-  git rebase --signoff origin/main
+  git rebase --force-rebase --signoff upstream/main
   git push --force-with-lease
 EOF
   exit 1
