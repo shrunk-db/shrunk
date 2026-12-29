@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "A tiny time series database that stores compressed blocks and queries them without fully decoding"
-license = "GPL-3.0-or-later"
+license = "MIT"
 
 [features]
 # Local opt-in: leave normal library/CLI/service builds on the serial path.
