@@ -149,6 +149,31 @@ are `feat`, `fix`, `perf`, `docs`, `test`, and `chore`, and the title must be
 at most 72 characters. `tests/spec_contract.rs` runs the script on the examples.
 Use the body to explain why the change is needed. Reference issues when relevant.
 
+### Developer Certificate of Origin (DCO)
+
+Every non-merge commit in a pull request must be signed off under the
+[Developer Certificate of Origin (DCO) 1.1](https://developercertificate.org/).
+By adding a `Signed-off-by` line to your commit message, you certify that you
+wrote or otherwise have the right to submit the contribution under the project's
+open-source license.
+
+Use `-s` / `--signoff` when committing:
+
+```sh
+git commit -s -m "feat: short description"
+```
+
+For an unsigned tip, use `git commit --amend --no-edit -s`. For earlier
+commits, only sign off the whole branch if you can certify every change.
+The following commands rewrite history, so coordinate with collaborators first:
+
+```sh
+git rebase --force-rebase --signoff upstream/main
+git push --force-with-lease
+```
+
+CI verifies commit sign-offs automatically via `scripts/check-dco.sh`.
+
 ## Pull request process
 
 1. Rebase on the latest upstream `main`.

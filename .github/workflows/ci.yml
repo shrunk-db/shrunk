@@ -29,6 +29,22 @@ jobs:
           TITLE: ${{ github.event.pull_request.title }}
         run: bash scripts/check-pr-title.sh
 
+  dco:
+    name: dco
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: test DCO trailer detection
+        run: sh scripts/test-dco.sh
+      - name: check commit sign-offs
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: sh scripts/check-dco.sh
+
   rustfmt:
     name: rustfmt
     runs-on: ubuntu-latest
